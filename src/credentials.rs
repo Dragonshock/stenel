@@ -1,5 +1,5 @@
 //! Shared credentials resolution, graceful offline degradation, and unified model asset path
-//! lookup for `emacs-speech-core`.
+//! lookup for the `stenel-core` Rust engine.
 //!
 //! Zero hardcoded user home paths: all home-relative defaults are derived strictly from
 //! `std::env::var_os("HOME")` / `XDG_CONFIG_HOME` / `XDG_DATA_HOME`.
@@ -19,7 +19,7 @@ pub const DEFAULT_CORRECTION_API_BASE: &str = "https://ai.ctaigw.cn";
 /// Canonical Silero VAD 16 kHz ONNX filename.
 pub const SILERO_VAD_FILENAME: &str = "silero_vad_16k.onnx";
 
-/// Canonical GTCRN causal speech denoiser ONNX filename (voice mode sidechain).
+/// Canonical GTCRN causal speech denoiser ONNX filename (audio mode sidechain).
 pub const GTCRN_MODEL_FILENAME: &str = "gtcrn_simple.onnx";
 
 /// Canonical local streaming Paraformer INT8 model directory name.
@@ -32,18 +32,16 @@ pub const PARAFORMER_FILE_DECODER: &str = "decoder.int8.onnx";
 pub const PARAFORMER_FILE_TOKENS: &str = "tokens.txt";
 
 /// Environment variable overriding the unified models root directory.
-pub const EMACS_SPEECH_MODELS_DIR_ENV: &str = "EMACS_SPEECH_MODELS_DIR";
+pub const STENEL_MODELS_DIR_ENV: &str = "STENEL_MODELS_DIR";
 
 /// Environment variable overriding the credentials file path.
-pub const EMACS_SPEECH_CREDENTIALS_PATH_ENV: &str = "EMACS_SPEECH_CREDENTIALS_PATH";
+pub const STENEL_CREDENTIALS_PATH_ENV: &str = "STENEL_CREDENTIALS_PATH";
 
-/// Environment variables overriding the GTCRN model file path.
-pub const ES_GTCRN_MODEL_PATH_ENV: &str = "ES_GTCRN_MODEL_PATH";
-pub const EVS_GTCRN_MODEL_PATH_ENV: &str = "EVS_GTCRN_MODEL_PATH";
+/// Environment variable overriding the GTCRN model file path.
+pub const STENEL_GTCRN_MODEL_PATH_ENV: &str = "STENEL_GTCRN_MODEL_PATH";
 
-/// Environment variables overriding the local Paraformer model directory.
-pub const ES_LOCAL_ASR_MODEL_DIR_ENV: &str = "ES_LOCAL_ASR_MODEL_DIR";
-pub const EVS_LOCAL_ASR_MODEL_DIR_ENV: &str = "EVS_LOCAL_ASR_MODEL_DIR";
+/// Environment variable overriding the local Paraformer model directory (plus the generic fallback).
+pub const STENEL_LOCAL_ASR_MODEL_DIR_ENV: &str = "STENEL_LOCAL_ASR_MODEL_DIR";
 pub const LOCAL_ASR_MODEL_DIR_ENV: &str = "LOCAL_ASR_MODEL_DIR";
 
 /// Return `$HOME` when set and non-empty (never falls back to any hardcoded username).
@@ -85,18 +83,28 @@ pub fn expand_tilde(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-/// Primary credentials file path (`${XDG_CONFIG_HOME:-$HOME/.config}/emacs-speech/credentials.env`).
+/// Primary credentials file path (`${XDG_CONFIG_HOME:-$HOME/.config}/stenel/credentials.env`).
 pub fn primary_credentials_path() -> Option<PathBuf> {
+    xdg_config_home().map(|d| d.join("stenel").join("credentials.env"))
+}
+
+/// Read-only legacy credentials file path (`${XDG_CONFIG_HOME:-$HOME/.config}/emacs-speech/credentials.env`).
+pub fn legacy_speech_credentials_path() -> Option<PathBuf> {
     xdg_config_home().map(|d| d.join("emacs-speech").join("credentials.env"))
 }
 
-/// Read-only fallback credentials file path (`${XDG_CONFIG_HOME:-$HOME/.config}/emacs-meeting/credentials.env`).
-pub fn fallback_credentials_path() -> Option<PathBuf> {
+/// Read-only legacy credentials file path (`${XDG_CONFIG_HOME:-$HOME/.config}/emacs-meeting/credentials.env`).
+pub fn legacy_meeting_credentials_path() -> Option<PathBuf> {
     xdg_config_home().map(|d| d.join("emacs-meeting").join("credentials.env"))
 }
 
-/// Primary XDG unified models root (`${XDG_DATA_HOME:-$HOME/.local/share}/emacs-speech/models`).
+/// Primary XDG unified models root (`${XDG_DATA_HOME:-$HOME/.local/share}/stenel/models`).
 pub fn primary_xdg_models_dir() -> Option<PathBuf> {
+    xdg_data_home().map(|d| d.join("stenel").join("models"))
+}
+
+/// Read-only legacy XDG models root (`${XDG_DATA_HOME:-$HOME/.local/share}/emacs-speech/models`).
+pub fn legacy_xdg_models_dir() -> Option<PathBuf> {
     xdg_data_home().map(|d| d.join("emacs-speech").join("models"))
 }
 
@@ -228,7 +236,8 @@ fn load_env_file(path: &Path) -> Option<HashMap<String, String>> {
 /// Lookup precedence per key:
 /// 1. `env_lookup(key)` (process environment variable)
 /// 2. Each candidate `.env` file in order (explicit `credentials_path` ->
-///    `~/.config/emacs-speech/credentials.env` -> `~/.config/emacs-meeting/credentials.env`)
+///    `~/.config/stenel/credentials.env` -> `~/.config/emacs-speech/credentials.env` ->
+///    `~/.config/emacs-meeting/credentials.env`)
 pub fn resolve_credentials_with<F>(
     env_lookup: F,
     candidate_files: &[PathBuf],
@@ -280,9 +289,10 @@ where
 
 /// Resolve credentials via the unified read-only chain:
 /// 1. Process environment variables (`CTAIGW_API_KEY`, `CTAIGW_BASE_URL`, `CORRECTION_API_KEY`, `CORRECTION_API_BASE`)
-/// 2. `explicit_path` (from `start_session.credentials_path`) or `EMACS_SPEECH_CREDENTIALS_PATH`
-/// 3. `${XDG_CONFIG_HOME:-$HOME/.config}/emacs-speech/credentials.env`
-/// 4. Read-only compatibility fallback `${XDG_CONFIG_HOME:-$HOME/.config}/emacs-meeting/credentials.env`
+/// 2. `explicit_path` (from `start_session.credentials_path`) or `STENEL_CREDENTIALS_PATH`
+/// 3. `${XDG_CONFIG_HOME:-$HOME/.config}/stenel/credentials.env`
+/// 4. Read-only compatibility fallback `${XDG_CONFIG_HOME:-$HOME/.config}/emacs-speech/credentials.env`
+/// 5. Read-only compatibility fallback `${XDG_CONFIG_HOME:-$HOME/.config}/emacs-meeting/credentials.env`
 pub fn resolve_credentials(explicit_path: Option<&Path>) -> ResolvedCredentials {
     let mut candidates = Vec::new();
     if let Some(p) = explicit_path
@@ -290,19 +300,21 @@ pub fn resolve_credentials(explicit_path: Option<&Path>) -> ResolvedCredentials 
     {
         candidates.push(expand_tilde(p));
     } else if let Some(env_p) =
-        std::env::var_os(EMACS_SPEECH_CREDENTIALS_PATH_ENV).filter(|v| !v.is_empty())
+        std::env::var_os(STENEL_CREDENTIALS_PATH_ENV).filter(|v| !v.is_empty())
     {
         candidates.push(expand_tilde(&PathBuf::from(env_p)));
     }
-    if let Some(primary) = primary_credentials_path()
-        && !candidates.contains(&primary)
+    for candidate in [
+        primary_credentials_path(),
+        legacy_speech_credentials_path(),
+        legacy_meeting_credentials_path(),
+    ]
+    .into_iter()
+    .flatten()
     {
-        candidates.push(primary);
-    }
-    if let Some(fallback) = fallback_credentials_path()
-        && !candidates.contains(&fallback)
-    {
-        candidates.push(fallback);
+        if !candidates.contains(&candidate) {
+            candidates.push(candidate);
+        }
     }
     resolve_credentials_with(|k| std::env::var(k).ok(), &candidates)
 }
@@ -350,11 +362,12 @@ impl ModelAssetPaths {
     /// `sherpa-onnx-streaming-paraformer-trilingual-zh-cantonese-en`) across the unified chain:
     ///
     /// 1. `explicit_models_dir` (from `start_session.models_dir` or `CoreEngineConfig`)
-    /// 2. `EMACS_SPEECH_MODELS_DIR`
-    /// 3. `$XDG_DATA_HOME/emacs-speech/models` -> `$HOME/.local/share/emacs-speech/models`
-    /// 4. `$HOME/Library/Application Support/EmacsVideoSubHelper/models`
-    /// 5. `$HOME/Library/Application Support/EmacsMeetingHelper/models`
-    /// 6. Helper Bundle Resources (`<exe_dir>/../Resources` and `.../Resources/models`)
+    /// 2. `STENEL_MODELS_DIR`
+    /// 3. `$XDG_DATA_HOME/stenel/models` -> `$HOME/.local/share/stenel/models`
+    /// 4. `$XDG_DATA_HOME/emacs-speech/models` -> `$HOME/.local/share/emacs-speech/models`
+    /// 5. `$HOME/Library/Application Support/EmacsVideoSubHelper/models`
+    /// 6. `$HOME/Library/Application Support/EmacsMeetingHelper/models`
+    /// 7. Helper Bundle Resources (`<exe_dir>/../Resources` and `.../Resources/models`)
     pub fn resolve(explicit_models_dir: Option<&Path>, executable_path: Option<&Path>) -> Self {
         let mut roots = Vec::new();
         let mut push_unique = |p: PathBuf| {
@@ -369,12 +382,15 @@ impl ModelAssetPaths {
             push_unique(expand_tilde(dir));
         }
         if let Some(env_dir) =
-            std::env::var_os(EMACS_SPEECH_MODELS_DIR_ENV).filter(|v| !v.is_empty())
+            std::env::var_os(STENEL_MODELS_DIR_ENV).filter(|v| !v.is_empty())
         {
             push_unique(expand_tilde(&PathBuf::from(env_dir)));
         }
         if let Some(xdg) = primary_xdg_models_dir() {
             push_unique(xdg);
+        }
+        if let Some(xdg_legacy) = legacy_xdg_models_dir() {
+            push_unique(xdg_legacy);
         }
         if let Some(v2_legacy) = legacy_video_sub_models_dir() {
             push_unique(v2_legacy);
@@ -394,10 +410,8 @@ impl ModelAssetPaths {
             push_unique(res.clone());
         }
 
-        let gtcrn_env = std::env::var_os(ES_GTCRN_MODEL_PATH_ENV)
-            .or_else(|| std::env::var_os(EVS_GTCRN_MODEL_PATH_ENV));
-        let paraformer_env = std::env::var_os(ES_LOCAL_ASR_MODEL_DIR_ENV)
-            .or_else(|| std::env::var_os(EVS_LOCAL_ASR_MODEL_DIR_ENV))
+        let gtcrn_env = std::env::var_os(STENEL_GTCRN_MODEL_PATH_ENV);
+        let paraformer_env = std::env::var_os(STENEL_LOCAL_ASR_MODEL_DIR_ENV)
             .or_else(|| std::env::var_os(LOCAL_ASR_MODEL_DIR_ENV));
 
         Self::resolve_from_roots(&roots, gtcrn_env.as_deref(), paraformer_env.as_deref())
@@ -467,7 +481,7 @@ mod tests {
         fn new(tag: &str) -> Self {
             let id = SEQ.fetch_add(1, Ordering::Relaxed);
             let dir = std::env::temp_dir().join(format!(
-                "es-cred-test-{tag}-{}-{id}",
+                "st-cred-test-{tag}-{}-{id}",
                 std::process::id()
             ));
             fs::create_dir_all(&dir).unwrap();

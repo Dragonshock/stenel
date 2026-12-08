@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Git pre-push privacy & clean-repo gate for emacs-speech.
+# Git pre-push privacy & clean-repo gate for stenel.
 #
 # Install (once per clone):
 #   ln -sf ../../scripts/pre-push .git/hooks/pre-push
@@ -15,7 +15,7 @@ set -euo pipefail
 ZERO_SHA="0000000000000000000000000000000000000000"
 MAX_BLOB_BYTES=524288
 FAILED=0
-TMPFILE="$(mktemp "${TMPDIR:-/tmp}/es-pre-push.XXXXXX")"
+TMPFILE="$(mktemp "${TMPDIR:-/tmp}/st-pre-push.XXXXXX")"
 trap 'rm -f "${TMPFILE}"' EXIT INT TERM
 
 # Run `git grep` on a commit tree and write matches to $TMPFILE.

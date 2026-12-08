@@ -1,6 +1,6 @@
 //! Shared compiled Silero VAD v6.3 ONNX model (`tract-onnx`) and canonical-path cache.
 //!
-//! Consumed by both `crate::meeting::vad` and `crate::voice::vad` so compiled ONNX graphs are
+//! Consumed by both `crate::mic::vad` and `crate::audio::vad` so compiled ONNX graphs are
 //! loaded lazily via `tokio::task::spawn_blocking`, reused across mode switches, and released
 //! cleanly on idle exit.
 
@@ -37,8 +37,8 @@ pub enum SileroError {
     Join(String),
 }
 
-/// Immutable compiled Silero VAD ONNX plan (`Send + Sync + Clone`), reused across both `meeting`
-/// and `voice` sessions with fresh per-session LSTM state.
+/// Immutable compiled Silero VAD ONNX plan (`Send + Sync + Clone`), reused across both `mic`
+/// and `audio` sessions with fresh per-session LSTM state.
 #[derive(Clone)]
 pub struct CompiledSileroModel {
     plan: Arc<TypedRunnableModel>,

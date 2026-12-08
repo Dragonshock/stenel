@@ -1,4 +1,4 @@
-//! D2: Dedicated OS-thread (`"evs-vad"`) Silero VAD v6.3 (`tract-onnx`) with optional
+//! D2: Dedicated OS-thread (`"st-audio-vad"`) Silero VAD v6.3 (`tract-onnx`) with optional
 //! causal GTCRN sidechain speech enhancement (`sherpa-onnx` v2.0.3 `SherpaOnnxOnlineSpeechDenoiser`).
 //!
 //! Architectural invariants:
@@ -51,7 +51,7 @@ pub const VAD_FRAME_MS: u64 = 32;
 pub const GTCRN_FRAME_SHIFT_SAMPLES: usize = 256;
 
 /// Environment variable overriding the GTCRN model file path (authoritative when non-empty).
-pub const GTCRN_MODEL_PATH_ENV: &str = "EVS_GTCRN_MODEL_PATH";
+pub const GTCRN_MODEL_PATH_ENV: &str = "STENEL_GTCRN_MODEL_PATH";
 
 /// Default electronic noise floor for onset triggering (dBFS, computed on raw artifact-free PCM).
 pub const DEFAULT_MIN_ENERGY_DBFS: f32 = -68.0;
@@ -1736,7 +1736,7 @@ impl VadEngine {
 }
 
 // ============================================================================
-// Dedicated OS Thread ("evs-vad")
+// Dedicated OS Thread ("st-audio-vad")
 // ============================================================================
 
 /// Dedicated OS thread handle running D2 [`VadEngine`] (Silero VAD + `!Send` GTCRN sidechain).
@@ -1746,7 +1746,7 @@ pub struct VadThreadHandle {
 }
 
 impl VadThreadHandle {
-    /// Load `config.model_path` and spawn the dedicated `"evs-vad"` OS thread.
+    /// Load `config.model_path` and spawn the dedicated `"st-audio-vad"` OS thread.
     pub fn spawn(
         config: VadConfig,
         frame_rx: std_mpsc::Receiver<VideoAudioFrame>,
@@ -1766,8 +1766,8 @@ impl VadThreadHandle {
         .map_err(VadError::ThreadSpawn)
     }
 
-    /// Spawn the dedicated `"evs-vad"` OS thread using a pre-loaded [`CompiledSileroModel`].
-    /// Initializes `OnlineSpeechDenoiser` inside `"evs-vad"` to preserve `!Send + !Sync` thread
+    /// Spawn the dedicated `"st-audio-vad"` OS thread using a pre-loaded [`CompiledSileroModel`].
+    /// Initializes `OnlineSpeechDenoiser` inside `"st-audio-vad"` to preserve `!Send + !Sync` thread
     /// confinement, and updates `gtcrn_active` immediately upon startup.
     pub fn spawn_with_model(
         model: CompiledSileroModel,
@@ -1782,7 +1782,7 @@ impl VadThreadHandle {
         let (ready_tx, ready_rx) = std_mpsc::sync_channel::<bool>(1);
 
         let join = thread::Builder::new()
-            .name("evs-vad".to_owned())
+            .name("st-audio-vad".to_owned())
             .spawn(move || {
                 let mut engine =
                     VadEngine::new(&model, config, max_utterance_ms, word_gap_cut_requested);
@@ -1821,14 +1821,14 @@ impl VadThreadHandle {
         Ok(Self { gtcrn_active, join })
     }
 
-    /// Returns `true` if the GTCRN sidechain loaded and is active on `"evs-vad"`.
+    /// Returns `true` if the GTCRN sidechain loaded and is active on `"st-audio-vad"`.
     pub fn is_gtcrn_active(&self) -> bool {
         self.gtcrn_active.load(Ordering::Acquire)
     }
 
-    /// Wait for `"evs-vad"` to drain and exit cleanly after `audio -> vad` closes.
+    /// Wait for `"st-audio-vad"` to drain and exit cleanly after `audio -> vad` closes.
     pub fn join(self) -> Result<(), VadError> {
-        self.join.join().expect("evs-vad thread panicked")
+        self.join.join().expect("st-audio-vad thread panicked")
     }
 }
 
@@ -1872,7 +1872,7 @@ mod tests {
         VideoAudioFrame {
             pcm_16k_f32: arr,
             host_time_ns: clock_ms * 1_000_000,
-            rms_dbfs: crate::voice::audio::frame_rms_dbfs(&arr),
+            rms_dbfs: crate::audio::audio::frame_rms_dbfs(&arr),
             internal_clock_ms: clock_ms,
             discontinuity,
             synthetic_silence: false,
@@ -1886,7 +1886,7 @@ mod tests {
         static SPEECH: OnceLock<Vec<f32>> = OnceLock::new();
         SPEECH.get_or_init(|| {
             let tmp = std::env::temp_dir().join(format!(
-                "evs_vad_test_speech_{}.wav",
+                "stenel_vad_test_speech_{}.wav",
                 std::process::id()
             ));
             let text = "one two three four five six seven eight nine ten eleven twelve thirteen \
@@ -2391,18 +2391,18 @@ mod tests {
 
     #[test]
     fn audio_200ms_pause_watchdog_drives_vad_thread_to_flush_hangover_cleanly() {
-        // End-to-end D1 ("evs-dsp") -> D2 ("evs-vad") integration test proving that pausing video
+        // End-to-end D1 ("st-audio-dsp") -> D2 ("st-audio-vad") integration test proving that pausing video
         // (stopping IOProc callbacks) causes D1's 200 ms watchdog (90 frames = 900 ms) to push
         // D2 (with real GTCRN + real Silero VAD) cleanly through Hangover without stalling!
         let speech = real_speech_samples_16k();
-        let audio_cfg = crate::voice::audio::AudioConfig {
-            pause_watchdog_ms: crate::voice::audio::PAUSE_WATCHDOG_MS,
-            max_watchdog_silence_frames: crate::voice::audio::MAX_WATCHDOG_SILENCE_FRAMES,
+        let audio_cfg = crate::audio::audio::AudioConfig {
+            pause_watchdog_ms: crate::audio::audio::PAUSE_WATCHDOG_MS,
+            max_watchdog_silence_frames: crate::audio::audio::MAX_WATCHDOG_SILENCE_FRAMES,
             long_pause_reset_ms: 1_400,
             output_channel_capacity: 256,
-            ..crate::voice::audio::AudioConfig::default()
+            ..crate::audio::audio::AudioConfig::default()
         };
-        let (ingress, consumers) = crate::voice::audio::create_audio_bridge(&audio_cfg);
+        let (ingress, consumers) = crate::audio::audio::create_audio_bridge(&audio_cfg);
         let (audio_tx, audio_rx) = std_mpsc::sync_channel(audio_cfg.output_channel_capacity);
         let (vad_tx, mut vad_rx) = tokio::sync::mpsc::channel(256);
 
@@ -2419,9 +2419,9 @@ mod tests {
             max_ms,
             word_gap,
         )
-        .expect("spawn evs-vad");
-        let audio_handle = crate::voice::audio::AudioThreadHandle::spawn(audio_cfg, consumers, audio_tx)
-            .expect("spawn evs-dsp");
+        .expect("spawn st-audio-vad");
+        let audio_handle = crate::audio::audio::AudioThreadHandle::spawn(audio_cfg, consumers, audio_tx)
+            .expect("spawn st-audio-dsp");
 
         ingress.set_capturing(true);
         // Push 1.2 s of 16 kHz real speech via SPSC, then STOP pushing (simulating user hitting Space to pause).
@@ -2460,7 +2460,7 @@ mod tests {
         }
 
         let _reclaimed = audio_handle.stop_and_join();
-        vad_handle.join().expect("evs-vad join cleanly");
+        vad_handle.join().expect("st-audio-vad join cleanly");
 
         assert!(saw_start, "VAD must detect speech start");
         assert!(
@@ -2701,7 +2701,7 @@ mod tests {
 
     #[test]
     fn gtcrn_three_level_path_resolution_honors_authoritative_override_and_fallback() {
-        let base = std::env::temp_dir().join(format!("evs_vad_resolve_{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("stenel_vad_resolve_{}", std::process::id()));
         let primary = base.join("primary");
         let fallback = base.join("fallback");
         let _ = std::fs::remove_dir_all(&base);

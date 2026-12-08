@@ -3,8 +3,8 @@ import Darwin
 import Dispatch
 import Foundation
 
-// All C ABI audio control & exit callbacks live in `MeetingCaptureBridge.swift` as explicit
-// `nonisolated` top-level free functions (`es*Trampoline`) because top-level closures in
+// All C ABI audio control & exit callbacks live in `MicCaptureBridge.swift` as explicit
+// `nonisolated` top-level free functions (`stenel*Trampoline`) because top-level closures in
 // `main.swift` inherit `@MainActor` isolation under Swift 6 and trap on Rust Tokio threads.
 
 // MARK: - CLI Argument Parsing (Non-Sensitive Arguments Only)
@@ -15,7 +15,7 @@ private struct HelperOptions {
 
 private func defaultHelperLogPath() -> String {
     let baseDir = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent(".config/emacs/var/emacs-speech.noindex", isDirectory: true)
+        .appendingPathComponent(".config/emacs/var/stenel.noindex", isDirectory: true)
     return baseDir.appendingPathComponent("helper.log").path
 }
 
@@ -60,7 +60,7 @@ private func parseHelperOptions(arguments: [String]) -> HelperOptions {
 // MARK: - Logging & Stderr Redirection
 
 private func logStderr(_ message: String) {
-    let line = "[EmacsSpeechHelper] \(message)\n"
+    let line = "[StenelHelper] \(message)\n"
     if let data = line.data(using: .utf8) {
         FileHandle.standardError.write(data)
     }
@@ -122,7 +122,7 @@ private func resolveCanonicalExecutablePath() -> String {
 @MainActor
 private final class HelperLifecycle: NSObject, NSApplicationDelegate {
     private var coreHandle: OpaquePointer?
-    private var coordinator: SpeechAudioCoordinator?
+    private var coordinator: StenelAudioCoordinator?
     private var retainedSwiftCtx: UnsafeMutableRawPointer?
     private var didFinishLaunching = false
     private var pendingExitBeforeRun = false
@@ -131,7 +131,7 @@ private final class HelperLifecycle: NSObject, NSApplicationDelegate {
 
     init(
         coreHandle: OpaquePointer,
-        coordinator: SpeechAudioCoordinator,
+        coordinator: StenelAudioCoordinator,
         retainedSwiftCtx: UnsafeMutableRawPointer
     ) {
         self.coreHandle = coreHandle
@@ -149,7 +149,7 @@ private final class HelperLifecycle: NSObject, NSApplicationDelegate {
             let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
             source.setEventHandler { [weak self] in
                 MainActor.assumeIsolated {
-                    self?.requestOrderedExit(reason: UInt32(ES_EXIT_REASON_SHUTDOWN_CMD))
+                    self?.requestOrderedExit(reason: UInt32(STENEL_EXIT_REASON_SHUTDOWN_CMD))
                 }
             }
             source.resume()
@@ -188,7 +188,7 @@ private final class HelperLifecycle: NSObject, NSApplicationDelegate {
     ///   1. Signal coordinator & bridges to refuse new starts and detach `coreHandle`;
     ///   2. Stop Rust IPC / Tokio workers so Rust stops invoking callbacks;
     ///   3. Synchronously stop & destroy all Core Audio IOProcs, listeners, Tap/aggregates & App Nap;
-    ///   4. Destroy Rust `EsCoreHandle` and release `swift_ctx`.
+    ///   4. Destroy Rust `StenelCoreHandle` and release `swift_ctx`.
     func performOrderedShutdown() {
         guard !didShutdown else { return }
         didShutdown = true
@@ -201,18 +201,18 @@ private final class HelperLifecycle: NSObject, NSApplicationDelegate {
         coordinator?.beginShutdown()
 
         if let handle = coreHandle {
-            es_core_shutdown(handle)
+            stenel_core_shutdown(handle)
         }
 
         coordinator?.stopCaptureSynchronously()
 
         if let handle = coreHandle {
-            es_core_destroy(handle)
+            stenel_core_destroy(handle)
             coreHandle = nil
         }
 
         if let ctx = retainedSwiftCtx {
-            Unmanaged<SpeechAudioCoordinator>.fromOpaque(ctx).release()
+            Unmanaged<StenelAudioCoordinator>.fromOpaque(ctx).release()
             retainedSwiftCtx = nil
         }
         coordinator = nil
@@ -227,7 +227,7 @@ private func runHelperMain() -> Never {
     redirectStderrToLogFile(at: options.logFilePath)
 
     // Initialize AppKit as an accessory (LSUIElement) agent so macOS attributes TCC
-    // Microphone & System Audio Capture prompts to EmacsSpeechHelper.app with zero Dock icon.
+    // Microphone & System Audio Capture prompts to StenelHelper.app with zero Dock icon.
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
 
@@ -237,19 +237,19 @@ private func runHelperMain() -> Never {
     guard let coreHandle = options.logFilePath.withCString({ logPtr in
         helperVersion.withCString { verPtr in
             executablePath.withCString { exePtr in
-                es_core_create(logPtr, verPtr, exePtr)
+                stenel_core_create(logPtr, verPtr, exePtr)
             }
         }
     }) else {
-        logStderr("fatal: es_core_create failed (version=\(helperVersion), log=\(options.logFilePath))")
+        logStderr("fatal: stenel_core_create failed (version=\(helperVersion), log=\(options.logFilePath))")
         exit(1)
     }
 
-    let coordinator = SpeechAudioCoordinator(coreHandle: coreHandle)
+    let coordinator = StenelAudioCoordinator(coreHandle: coreHandle)
     let swiftCtx = Unmanaged.passRetained(coordinator).toOpaque()
 
     // ADV-07 ordering invariant: install HelperLifecycle onto NSApplication.shared.delegate
-    // and wire `onRequestProcessExit` BEFORE calling `es_core_start_ipc`.
+    // and wire `onRequestProcessExit` BEFORE calling `stenel_core_start_ipc`.
     let lifecycle = HelperLifecycle(
         coreHandle: coreHandle,
         coordinator: coordinator,
@@ -261,23 +261,23 @@ private func runHelperMain() -> Never {
         lifecycle?.requestOrderedExit(reason: reasonCode)
     }
 
-    let callbacks = EsAudioControlCallbacks(
-        start_meeting_capture: esStartMeetingCaptureTrampoline,
-        start_voice_capture: esStartVoiceCaptureTrampoline,
-        update_voice_targets: esUpdateVoiceTargetsTrampoline,
-        stop_capture: esStopCaptureTrampoline,
-        list_audio_processes: esListAudioProcessesTrampoline,
-        request_process_exit: esRequestProcessExitTrampoline
+    let callbacks = StenelAudioControlCallbacks(
+        start_mic_capture: stenelStartMicCaptureTrampoline,
+        start_audio_capture: stenelStartAudioCaptureTrampoline,
+        update_audio_targets: stenelUpdateAudioTargetsTrampoline,
+        stop_capture: stenelStopCaptureTrampoline,
+        list_audio_processes: stenelListAudioProcessesTrampoline,
+        request_process_exit: stenelRequestProcessExitTrampoline
     )
 
-    let startStatus = es_core_start_ipc(coreHandle, callbacks, swiftCtx)
-    if startStatus == ES_ERR_LOCK_HELD {
-        // Another EmacsSpeechHelper instance already holds the single-instance flock.
+    let startStatus = stenel_core_start_ipc(coreHandle, callbacks, swiftCtx)
+    if startStatus == STENEL_ERR_LOCK_HELD {
+        // Another StenelHelper instance already holds the single-instance flock.
         lifecycle.performOrderedShutdown()
         exit(0)
     }
-    if startStatus != ES_OK {
-        logStderr("fatal: es_core_start_ipc failed with status \(startStatus)")
+    if startStatus != STENEL_OK {
+        logStderr("fatal: stenel_core_start_ipc failed with status \(startStatus)")
         lifecycle.performOrderedShutdown()
         exit(1)
     }

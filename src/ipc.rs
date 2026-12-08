@@ -1,5 +1,5 @@
-//! Unified short-path Unix Domain Socket NDJSON IPC server (`<DARWIN_USER_TEMP_DIR>/es-v1/s.sock`,
-//! `<= 103 B`, `0700`/`0600`), single-instance `flock` (`es-v1/helper.lock`, with 20 ms × 500 ms
+//! Unified short-path Unix Domain Socket NDJSON IPC server (`<DARWIN_USER_TEMP_DIR>/st-v1/s.sock`,
+//! `<= 103 B`, `0700`/`0600`), single-instance `flock` (`st-v1/helper.lock`, with 20 ms × 500 ms
 //! bounded handoff retry), `SO_NOSIGPIPE`, in-place `EINTR` non-blocking read/write retries,
 //! and immediate `EOF`/`EPIPE` client-disconnect detection.
 //!
@@ -22,7 +22,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 /// Unified short-path subdirectory under `DARWIN_USER_TEMP_DIR`.
-pub const IPC_SUBDIR: &str = "es-v1";
+pub const IPC_SUBDIR: &str = "st-v1";
 pub const IPC_SUBDIR_NAME: &str = IPC_SUBDIR;
 
 /// Short-path UDS socket filename (full path `<= 103` UTF-8 bytes on macOS `sun_path`).
@@ -51,14 +51,14 @@ const MAX_INBOUND_LINE_BYTES: usize = 1024 * 1024;
 const MAX_OUTBOUND_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 const READ_CHUNK_BYTES: usize = 16 * 1024;
 
-/// Standardized `ServerEvent::Error.code` constants combining v1 (`meeting`) + v2 (`voice`)
+/// Standardized `ServerEvent::Error.code` constants combining v1 (`mic`) + v2 (`audio`)
 /// + unified multi-mode codes.
 pub mod error_code {
-    // Meeting (v1) TCC & audio codes
+    // Mic (v1) TCC & audio codes
     pub const TCC_MIC_DENIED: &str = "tcc_mic_denied";
     pub const TCC_TAP_SILENT_ZERO: &str = "tcc_tap_silent_zero";
 
-    // Voice (v2) Tap & GTCRN codes
+    // Audio (v2) Tap & GTCRN codes
     pub const TAP_SILENT_ZERO: &str = "tap_silent_zero";
     pub const TAP_TARGET_EXITED: &str = "tap_target_exited";
     pub const GTCRN_UNAVAILABLE: &str = "gtcrn_unavailable";
@@ -93,7 +93,7 @@ pub enum IpcError {
     SocketPathTooLong { path: String, len: usize },
     #[error("UDS socket path is not valid UTF-8")]
     SocketPathNotUtf8,
-    #[error("another EmacsSpeechHelper instance holds helper.lock")]
+    #[error("another StenelHelper instance holds helper.lock")]
     LockHeld,
     #[error("failed to create or secure IPC directory: {0}")]
     DirSetup(io::Error),
@@ -117,13 +117,13 @@ pub struct IpcPaths {
 
 impl IpcPaths {
     /// Resolve macOS user-private temp dir via `confstr(_CS_DARWIN_USER_TEMP_DIR)`
-    /// and construct `<DARWIN_USER_TEMP_DIR>es-v1/{s.sock,helper.lock}`.
+    /// and construct `<DARWIN_USER_TEMP_DIR>st-v1/{s.sock,helper.lock}`.
     pub fn from_default_temp_dir() -> Result<Self, IpcError> {
         let base = resolve_darwin_user_temp_dir()?;
         Self::from_base_dir(base)
     }
 
-    /// Construct `<base_dir>/es-v1/{s.sock,helper.lock}` and assert socket path UTF-8 len `<= 103`.
+    /// Construct `<base_dir>/st-v1/{s.sock,helper.lock}` and assert socket path UTF-8 len `<= 103`.
     pub fn from_base_dir(base_dir: impl AsRef<Path>) -> Result<Self, IpcError> {
         Self::from_socket_dir(base_dir.as_ref().join(IPC_SUBDIR))
     }
@@ -142,7 +142,7 @@ impl IpcPaths {
     }
 }
 
-/// Resolve default unified UDS socket & lock paths under `DARWIN_USER_TEMP_DIR/es-v1`.
+/// Resolve default unified UDS socket & lock paths under `DARWIN_USER_TEMP_DIR/st-v1`.
 pub fn resolve_ipc_paths() -> Result<IpcPaths, IpcError> {
     IpcPaths::from_default_temp_dir()
 }
@@ -274,11 +274,13 @@ where
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionMode {
-    Meeting,
-    Voice,
+    #[serde(rename = "mic")]
+    Mic,
+    #[serde(rename = "audio")]
+    Audio,
 }
 
-/// Process Tap capture target selection mode matching `ES_TARGET_*` C ABI constants.
+/// Process Tap capture target selection mode matching `STENEL_TARGET_*` C ABI constants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TargetMode {
@@ -442,7 +444,7 @@ impl CaptureTarget {
     }
 }
 
-/// Active audio-producing process entry returned to Emacs for voice target selection.
+/// Active audio-producing process entry returned to Emacs for audio target selection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioProcessInfo {
     pub pid: u32,
@@ -474,7 +476,7 @@ pub struct StartCorrectorConfig {
     pub model: Option<String>,
 }
 
-/// Provenance tag for a read-only meeting context entry.
+/// Provenance tag for a read-only mic context entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContextOrigin {
@@ -483,7 +485,7 @@ pub enum ContextOrigin {
     Asr,
 }
 
-/// Single finalized context entry sent by Emacs in `meeting` `start_session` or `context_snapshot`.
+/// Single finalized context entry sent by Emacs in `mic` `start_session` or `context_snapshot`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextEntry {
     pub segment_id: String,
@@ -845,7 +847,7 @@ pub enum SessionState {
     Stopped,
 }
 
-/// Microphone TCC authorization state reported in `meeting` mode `status`.
+/// Microphone TCC authorization state reported in `mic` mode `status`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TccMicState {
@@ -854,7 +856,7 @@ pub enum TccMicState {
     Unknown,
 }
 
-/// Process Tap reference audio health reported in `meeting` mode `status`.
+/// Process Tap reference audio health reported in `mic` mode `status`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TccTapState {
@@ -862,7 +864,7 @@ pub enum TccTapState {
     SilentZeroSuspected,
 }
 
-/// Process Tap capture health state reported in `voice` mode `status`.
+/// Process Tap capture health state reported in `audio` mode `status`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TapState {
@@ -885,8 +887,8 @@ pub enum CorrectorState {
 ///
 /// - Pushes `Hello` immediately upon UDS accept (with `helper_version`, `executable_path`, `pid`).
 /// - Replies `HelloAck` to client `hello` handshake probes (including while `draining`).
-/// - Omits `start_ms`/`end_ms` strictly in `voice` mode (`Option::None`).
-/// - Omits `aec_active`/`tcc_mic`/`tcc_tap` in `voice` status and `tap_state`/`target_desc`/`gtcrn_active` in `meeting` status.
+/// - Omits `start_ms`/`end_ms` strictly in `audio` mode (`Option::None`).
+/// - Omits `aec_active`/`tcc_mic`/`tcc_tap` in `audio` status and `tap_state`/`target_desc`/`gtcrn_active` in `mic` status.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerEvent {
@@ -920,14 +922,14 @@ pub enum ServerEvent {
         corrector_state: CorrectorState,
         #[serde(default)]
         offline_local_only: bool,
-        // Meeting-specific fields (strictly omitted in voice mode)
+        // Mic-specific fields (strictly omitted in audio mode)
         #[serde(default, skip_serializing_if = "Option::is_none")]
         aec_active: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tcc_mic: Option<TccMicState>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tcc_tap: Option<TccTapState>,
-        // Voice-specific fields (strictly omitted in meeting mode)
+        // Audio-specific fields (strictly omitted in mic mode)
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tap_state: Option<TapState>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -947,10 +949,10 @@ pub enum ServerEvent {
         revision: u32,
         text: String,
         will_correct: bool,
-        /// Populated in `meeting` mode; strictly `None` (omitted from wire JSON) in `voice` mode.
+        /// Populated in `mic` mode; strictly `None` (omitted from wire JSON) in `audio` mode.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         start_ms: Option<u64>,
-        /// Populated in `meeting` mode; strictly `None` (omitted from wire JSON) in `voice` mode.
+        /// Populated in `mic` mode; strictly `None` (omitted from wire JSON) in `audio` mode.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         end_ms: Option<u64>,
     },
@@ -978,7 +980,7 @@ pub enum ServerEvent {
 }
 
 impl ServerEvent {
-    pub fn meeting_status(
+    pub fn mic_status(
         session_id: String,
         state: SessionState,
         aec_active: bool,
@@ -989,7 +991,7 @@ impl ServerEvent {
     ) -> Self {
         ServerEvent::Status {
             session_id,
-            mode: Some(SessionMode::Meeting),
+            mode: Some(SessionMode::Mic),
             state,
             corrector_state,
             offline_local_only,
@@ -1002,7 +1004,7 @@ impl ServerEvent {
         }
     }
 
-    pub fn voice_status(
+    pub fn audio_status(
         session_id: String,
         state: SessionState,
         tap_state: TapState,
@@ -1013,7 +1015,7 @@ impl ServerEvent {
     ) -> Self {
         ServerEvent::Status {
             session_id,
-            mode: Some(SessionMode::Voice),
+            mode: Some(SessionMode::Audio),
             state,
             corrector_state,
             offline_local_only,
@@ -1112,7 +1114,7 @@ impl ActiveClient {
         let start_len = self.tx_buf.len();
         if let Err(err) = serde_json::to_writer(&mut self.tx_buf, event) {
             self.tx_buf.truncate(start_len);
-            eprintln!("emacs-speech-ipc: failed to serialize ServerEvent: {err}");
+            eprintln!("stenel-ipc: failed to serialize ServerEvent: {err}");
             return Ok(());
         }
         self.tx_buf.push(b'\n');
@@ -1228,7 +1230,7 @@ impl ActiveClient {
             match serde_json::from_slice::<ClientCommand>(line) {
                 Ok(cmd) => out.push(cmd),
                 Err(err) => {
-                    eprintln!("emacs-speech-ipc: ignoring invalid NDJSON command: {err}");
+                    eprintln!("stenel-ipc: ignoring invalid NDJSON command: {err}");
                 }
             }
         }
@@ -1239,7 +1241,7 @@ impl ActiveClient {
     }
 }
 
-/// Bound single-instance unified UDS NDJSON server (`es-v1/s.sock`).
+/// Bound single-instance unified UDS NDJSON server (`st-v1/s.sock`).
 ///
 /// Field drop order: `std_listener` drops first, `Drop::drop` unlinks `s.sock` while `_lock`
 /// is still held, and `_lock` releases last.
@@ -1250,7 +1252,7 @@ pub struct IpcServer {
 }
 
 impl IpcServer {
-    /// Bind on `<DARWIN_USER_TEMP_DIR>es-v1/s.sock` after acquiring `helper.lock` (500 ms handoff retry).
+    /// Bind on `<DARWIN_USER_TEMP_DIR>st-v1/s.sock` after acquiring `helper.lock` (500 ms handoff retry).
     pub fn bind_default() -> Result<Self, IpcError> {
         let paths = IpcPaths::from_default_temp_dir()?;
         Self::bind(paths)
@@ -1439,7 +1441,7 @@ impl IpcServer {
                             }
                         }
                         Err(err) => {
-                            eprintln!("emacs-speech-ipc: accept error: {err}");
+                            eprintln!("stenel-ipc: accept error: {err}");
                         }
                     }
                 }
@@ -1504,8 +1506,8 @@ mod tests {
     fn uds_socket_path_fits_within_103_bytes() {
         let paths = resolve_ipc_paths().expect("resolve_ipc_paths");
         let sock_str = paths.socket_path.to_str().expect("utf8");
-        assert!(sock_str.ends_with("es-v1/s.sock"), "unexpected: {sock_str}");
-        assert!(paths.lock_path.ends_with("es-v1/helper.lock"));
+        assert!(sock_str.ends_with("st-v1/s.sock"), "unexpected: {sock_str}");
+        assert!(paths.lock_path.ends_with("st-v1/helper.lock"));
         assert!(sock_str.len() <= MAX_SUN_PATH_BYTES);
 
         let suffix = "/s.sock";
@@ -1546,10 +1548,10 @@ mod tests {
     }
 
     #[test]
-    fn wire_schema_supports_unified_meeting_and_voice_fields_cleanly() {
-        // Voice start_session with `target` alias
+    fn wire_schema_supports_unified_mic_and_audio_fields_cleanly() {
+        // Audio start_session with `target` alias
         let cmd = ClientCommand::from_ndjson_line(
-            r#"{"type":"start_session","session_id":"s1","mode":"voice","asr":{"model":"qwen-audio-3.0-asr-flash"},"corrector":{"model":"deepseek-v4.1-flash-1017"},"models_dir":"/tmp/models","credentials_path":"/tmp/creds.env","target":{"mode":"bundle_ids","bundle_ids":["com.google.Chrome"]}}"#,
+            r#"{"type":"start_session","session_id":"s1","mode":"audio","asr":{"model":"qwen-audio-3.0-asr-flash"},"corrector":{"model":"deepseek-v4.1-flash-1017"},"models_dir":"/tmp/models","credentials_path":"/tmp/creds.env","target":{"mode":"bundle_ids","bundle_ids":["com.google.Chrome"]}}"#,
         )
         .unwrap();
         match cmd {
@@ -1561,7 +1563,7 @@ mod tests {
                 credentials_path,
                 ..
             } => {
-                assert_eq!(mode, SessionMode::Voice);
+                assert_eq!(mode, SessionMode::Audio);
                 assert_eq!(target_mode, TargetMode::BundleIds);
                 assert_eq!(
                     target_filter,
@@ -1573,8 +1575,8 @@ mod tests {
             other => panic!("unexpected: {other:?}"),
         }
 
-        // Voice UtteranceFinal MUST omit start_ms / end_ms
-        let voice_final = ServerEvent::UtteranceFinal {
+        // Audio UtteranceFinal MUST omit start_ms / end_ms
+        let audio_final = ServerEvent::UtteranceFinal {
             session_id: "s1".into(),
             segment_id: "seg-000001".into(),
             revision: 100,
@@ -1583,11 +1585,11 @@ mod tests {
             start_ms: None,
             end_ms: None,
         };
-        let line = voice_final.to_ndjson_line().unwrap();
-        assert!(!line.contains("start_ms"), "voice final leaked start_ms: {line}");
-        assert!(!line.contains("end_ms"), "voice final leaked end_ms: {line}");
+        let line = audio_final.to_ndjson_line().unwrap();
+        assert!(!line.contains("start_ms"), "audio final leaked start_ms: {line}");
+        assert!(!line.contains("end_ms"), "audio final leaked end_ms: {line}");
 
-        // Meeting UtteranceFinal carries start_ms / end_ms
+        // Mic UtteranceFinal carries start_ms / end_ms
         let mtg_final = ServerEvent::UtteranceFinal {
             session_id: "s2".into(),
             segment_id: "seg-000001".into(),
@@ -1601,8 +1603,8 @@ mod tests {
         assert!(line2.contains("\"start_ms\":120"));
         assert!(line2.contains("\"end_ms\":980"));
 
-        // Voice status omits mic/aec fields
-        let voice_st = ServerEvent::voice_status(
+        // Audio status omits mic/aec fields
+        let audio_st = ServerEvent::audio_status(
             "s1".into(),
             SessionState::Recording,
             TapState::Active,
@@ -1611,7 +1613,7 @@ mod tests {
             CorrectorState::Ready,
             false,
         );
-        let vst = voice_st.to_ndjson_line().unwrap();
+        let vst = audio_st.to_ndjson_line().unwrap();
         assert!(!vst.contains("tcc_mic"));
         assert!(!vst.contains("aec_active"));
         assert!(vst.contains("\"tap_state\":\"active\""));

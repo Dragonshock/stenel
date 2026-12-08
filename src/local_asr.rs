@@ -1,4 +1,4 @@
-//! Shared dedicated OS-thread (`"es-local-asr"`) streaming local ASR engine backed by
+//! Shared dedicated OS-thread (`"st-local-asr"`) streaming local ASR engine backed by
 //! statically linked `sherpa-onnx` v2.0.3 (`sherpa-onnx-streaming-paraformer-trilingual-zh-cantonese-en`
 //! INT8, 4 CPU threads, 1000 ms tail zero-padding, parameterized per-session stream lag, on-demand
 //! load, cross-mode/cross-session hot reuse with canonical model-dir verification, and
@@ -6,13 +6,13 @@
 //!
 //! Architectural invariants:
 //! - **Static thread confinement (`!Send + !Sync`)**: every `SherpaOnnx*` C FFI call and opaque
-//!   handle lives exclusively on `"es-local-asr"`.
+//!   handle lives exclusively on `"st-local-asr"`.
 //! - **Strict LIFO destruction**: `OnlineResultGuard` -> `OnlineStreamGuard` -> `OnlineRecognizerGuard`.
 //! - **Parameterized stream lag (ADV-09)**:
-//!   - `meeting` mode passes `MEETING_LOCAL_ASR_STREAM_LAG_SAMPLES = 2_048` (128 ms, matching v1 VAD `HardCapValley` 4-frame lookback);
-//!   - `voice` mode passes `VOICE_LOCAL_ASR_STREAM_LAG_SAMPLES = 4_096` (256 ms, matching v2 VAD `HardCapValley` 8-frame lookback).
+//!   - `mic` mode passes `MIC_LOCAL_ASR_STREAM_LAG_SAMPLES = 2_048` (128 ms, matching v1 VAD `HardCapValley` 4-frame lookback);
+//!   - `audio` mode passes `AUDIO_LOCAL_ASR_STREAM_LAG_SAMPLES = 4_096` (256 ms, matching v2 VAD `HardCapValley` 8-frame lookback).
 //! - **Canonical directory check before hot reuse (ADV-09)**: when `loaded_canonical_dir == resolved_canonical_dir`,
-//!   the loaded 227 MiB INT8 `OnlineRecognizer` is reused across `meeting` <-> `voice` switches at 0 ms;
+//!   the loaded 227 MiB INT8 `OnlineRecognizer` is reused across `mic` <-> `audio` switches at 0 ms;
 //!   if `models_dir` changes, the old recognizer is dropped first before loading the new weights.
 //! - **Long-session ORT Arena guard (V2-ADV-18)**: only when `active_stream.is_none()` during a
 //!   confirmed silence maintenance gap, inspects macOS Mach `TASK_VM_INFO.phys_footprint` and
@@ -48,14 +48,14 @@ pub const LOCAL_ASR_FEATURE_DIM: i32 = 80;
 /// Streaming push chunk size in 16 kHz samples: 160 ms = 2,560 samples (5 x 32 ms VAD frames).
 pub const LOCAL_ASR_PUSH_CHUNK_SAMPLES: usize = 2_560;
 
-/// Meeting-mode streaming lag buffer: 128 ms = 2,048 samples (4 x 32 ms VAD frames, v1 alignment).
-pub const MEETING_LOCAL_ASR_STREAM_LAG_SAMPLES: usize = 2_048;
+/// Mic-mode streaming lag buffer: 128 ms = 2,048 samples (4 x 32 ms VAD frames, v1 alignment).
+pub const MIC_LOCAL_ASR_STREAM_LAG_SAMPLES: usize = 2_048;
 
-/// Voice-mode streaming lag buffer: 256 ms = 4,096 samples (8 x 32 ms VAD frames, v2 alignment).
-pub const VOICE_LOCAL_ASR_STREAM_LAG_SAMPLES: usize = 4_096;
+/// Audio-mode streaming lag buffer: 256 ms = 4,096 samples (8 x 32 ms VAD frames, v2 alignment).
+pub const AUDIO_LOCAL_ASR_STREAM_LAG_SAMPLES: usize = 4_096;
 
-/// Default streaming lag buffer (voice-safe 4,096 samples).
-pub const LOCAL_ASR_STREAM_LAG_SAMPLES: usize = VOICE_LOCAL_ASR_STREAM_LAG_SAMPLES;
+/// Default streaming lag buffer (audio-safe 4,096 samples).
+pub const LOCAL_ASR_STREAM_LAG_SAMPLES: usize = AUDIO_LOCAL_ASR_STREAM_LAG_SAMPLES;
 
 /// Tail zero-padding appended on `SpeechEnd` before `InputFinished`: 1000 ms = 16,000 samples.
 pub const LOCAL_ASR_TAIL_ZERO_PAD_SAMPLES: usize = 16_000;
@@ -171,7 +171,7 @@ pub enum LocalAsrError {
     /// Underlying `sherpa-onnx` recognizer creation returned NULL.
     #[error("failed to initialize local sherpa-onnx recognizer at {model_dir}: {reason}")]
     RecognizerInitFailed { model_dir: PathBuf, reason: String },
-    /// Failed to spawn the dedicated `"es-local-asr"` OS worker thread.
+    /// Failed to spawn the dedicated `"st-local-asr"` OS worker thread.
     #[error("failed to spawn dedicated local ASR OS thread: {0}")]
     ThreadSpawn(#[from] std::io::Error),
     /// The `LocalAsrManager` has already been shut down.
@@ -203,27 +203,27 @@ pub struct ValidatedModelFiles {
     pub tokens_path: PathBuf,
 }
 
-/// Per-session parameters allowing `meeting` (2,048 lag) and `voice` (4,096 lag) to share one
+/// Per-session parameters allowing `mic` (2,048 lag) and `audio` (4,096 lag) to share one
 /// `LocalAsrManager` and verify `model_dir` consistency before hot reuse (ADV-09).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalAsrSessionParams {
-    /// Trailing 16 kHz samples retained unfed in `pending_f32` (`2_048` meeting, `4_096` voice).
+    /// Trailing 16 kHz samples retained unfed in `pending_f32` (`2_048` mic, `4_096` audio).
     pub stream_lag_samples: usize,
     /// Optional explicit Paraformer directory or unified models root for this session.
     pub model_dir: Option<PathBuf>,
 }
 
 impl LocalAsrSessionParams {
-    pub fn meeting(model_dir: Option<PathBuf>) -> Self {
+    pub fn mic(model_dir: Option<PathBuf>) -> Self {
         Self {
-            stream_lag_samples: MEETING_LOCAL_ASR_STREAM_LAG_SAMPLES,
+            stream_lag_samples: MIC_LOCAL_ASR_STREAM_LAG_SAMPLES,
             model_dir,
         }
     }
 
-    pub fn voice(model_dir: Option<PathBuf>) -> Self {
+    pub fn audio(model_dir: Option<PathBuf>) -> Self {
         Self {
-            stream_lag_samples: VOICE_LOCAL_ASR_STREAM_LAG_SAMPLES,
+            stream_lag_samples: AUDIO_LOCAL_ASR_STREAM_LAG_SAMPLES,
             model_dir,
         }
     }
@@ -846,7 +846,7 @@ impl LocalRecognizerBackend for SherpaParaformerBackend {
 }
 
 // ============================================================================
-// Worker Thread Control Plane, State Machine & Session Handles ("es-local-asr")
+// Worker Thread Control Plane, State Machine & Session Handles ("st-local-asr")
 // ============================================================================
 
 enum WorkerInput {
@@ -902,7 +902,7 @@ struct ActiveUtterance<S> {
     stream: Option<S>,
 }
 
-/// Worker-owned state confined strictly to `"es-local-asr"`.
+/// Worker-owned state confined strictly to `"st-local-asr"`.
 /// Field order enforces LIFO Drop (`active_utterance` before `recognizer`).
 struct WorkerState<B: LocalRecognizerBackend> {
     active_utterance: Option<ActiveUtterance<B::Stream>>,
@@ -1525,8 +1525,8 @@ impl LocalAsrSession {
     }
 }
 
-/// Process-level shared manager owning `"es-local-asr"`, on-demand Paraformer INT8 loading,
-/// cross-mode (`meeting` <-> `voice`) hot reuse, and idle auto-unload.
+/// Process-level shared manager owning `"st-local-asr"`, on-demand Paraformer INT8 loading,
+/// cross-mode (`mic` <-> `audio`) hot reuse, and idle auto-unload.
 pub struct LocalAsrManager {
     config: LocalAsrConfig,
     active_gen: Arc<AtomicU64>,
@@ -1554,7 +1554,7 @@ impl LocalAsrManager {
         let worker_metrics = Arc::clone(&metrics);
 
         let handle = thread::Builder::new()
-            .name("es-local-asr".to_owned())
+            .name("st-local-asr".to_owned())
             .spawn(move || {
                 run_worker_loop(
                     backend,
@@ -1598,7 +1598,7 @@ impl LocalAsrManager {
         })
     }
 
-    /// Start a session with explicit per-mode lag (`2_048` meeting / `4_096` voice) and optional
+    /// Start a session with explicit per-mode lag (`2_048` mic / `4_096` audio) and optional
     /// per-session `model_dir` override (verifying canonical directory match before hot reuse).
     pub fn start_session_with_params(
         &self,
@@ -1877,9 +1877,9 @@ mod tests {
         };
         let mgr = LocalAsrManager::with_backend(cfg, backend.clone()).unwrap();
 
-        // Session 1: meeting (2048 lag) on dir_a -> cold load
+        // Session 1: mic (2048 lag) on dir_a -> cold load
         let mut s1 = mgr
-            .start_session_with_params(LocalAsrSessionParams::meeting(Some(dir_a.0.clone())))
+            .start_session_with_params(LocalAsrSessionParams::mic(Some(dir_a.0.clone())))
             .unwrap();
         s1.send(LocalAsrInput::SpeechStart {
             seg_seq: 1,
@@ -1912,9 +1912,9 @@ mod tests {
         assert_eq!(mgr.stats().load_count, 1);
         assert_eq!(mgr.stats().hot_reuse_count, 0);
 
-        // Session 2: voice (4096 lag) on SAME dir_a -> 0 ms hot reuse!
+        // Session 2: audio (4096 lag) on SAME dir_a -> 0 ms hot reuse!
         let mut s2 = mgr
-            .start_session_with_params(LocalAsrSessionParams::voice(Some(dir_a.0.clone())))
+            .start_session_with_params(LocalAsrSessionParams::audio(Some(dir_a.0.clone())))
             .unwrap();
         s2.send(LocalAsrInput::SpeechStart {
             seg_seq: 1,
@@ -1949,7 +1949,7 @@ mod tests {
 
         // Session 3: switch models_dir to dir_b -> MUST unload dir_a and load dir_b!
         let mut s3 = mgr
-            .start_session_with_params(LocalAsrSessionParams::voice(Some(dir_b.0.clone())))
+            .start_session_with_params(LocalAsrSessionParams::audio(Some(dir_b.0.clone())))
             .unwrap();
         s3.send(LocalAsrInput::SpeechStart {
             seg_seq: 1,

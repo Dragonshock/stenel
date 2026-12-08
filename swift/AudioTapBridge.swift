@@ -6,7 +6,7 @@ import Dispatch
 import Foundation
 import Synchronization
 
-// NOTE: VoiceTapBridge is strictly Tap-Only (system/host audio capture)
+// NOTE: AudioTapBridge is strictly Tap-Only (system/host audio capture)
 // and intentionally touches zero microphone capture frameworks or input devices.
 
 // MARK: - Hard Real-Time Constants & Lock-Free Primitives (macOS 14.2+)
@@ -24,19 +24,19 @@ private let kAudioHardwareNopeStatus: OSStatus = 1_852_797_029
 /// Zero-ARC, lock-free atomic UInt64 storage compatible with macOS 14.2+ (uses Swift
 /// `Synchronization.Atomic<UInt64>` on macOS 15.0+ and naturally-atomic aligned arm64
 /// single-writer pointer access on macOS 14.2–14.x).
-private struct VoiceRTAtomicUInt64 {
+private struct AudioTapRTAtomicUInt64 {
     let rawPtr: UnsafeMutableRawPointer
     let useSwiftAtomic: Bool
 
-    static func allocate(initial: UInt64 = 0) -> VoiceRTAtomicUInt64 {
+    static func allocate(initial: UInt64 = 0) -> AudioTapRTAtomicUInt64 {
         if #available(macOS 15.0, *) {
             let ptr = UnsafeMutablePointer<Atomic<UInt64>>.allocate(capacity: 1)
             ptr.initialize(to: Atomic<UInt64>(initial))
-            return VoiceRTAtomicUInt64(rawPtr: UnsafeMutableRawPointer(ptr), useSwiftAtomic: true)
+            return AudioTapRTAtomicUInt64(rawPtr: UnsafeMutableRawPointer(ptr), useSwiftAtomic: true)
         } else {
             let ptr = UnsafeMutablePointer<UInt64>.allocate(capacity: 1)
             ptr.initialize(to: initial)
-            return VoiceRTAtomicUInt64(rawPtr: UnsafeMutableRawPointer(ptr), useSwiftAtomic: false)
+            return AudioTapRTAtomicUInt64(rawPtr: UnsafeMutableRawPointer(ptr), useSwiftAtomic: false)
         }
     }
 
@@ -81,7 +81,7 @@ private struct VoiceRTAtomicUInt64 {
 }
 
 /// Trivial value-type PCM encoding classification computed once off the RT thread.
-private enum VoiceSampleEncoding: UInt8 {
+private enum AudioTapSampleEncoding: UInt8 {
     case float32LE = 0
     case float32BE = 1
     case float64LE = 2
@@ -98,7 +98,7 @@ private enum VoiceSampleEncoding: UInt8 {
     case int32BE = 13
 
     static func classify(_ asbd: AudioStreamBasicDescription)
-        -> (encoding: VoiceSampleEncoding, bytesPerSample: Int, isNonInterleaved: Bool, channels: Int)?
+        -> (encoding: AudioTapSampleEncoding, bytesPerSample: Int, isNonInterleaved: Bool, channels: Int)?
     {
         guard asbd.mFormatID == kAudioFormatLinearPCM else { return nil }
         let channels = Int(asbd.mChannelsPerFrame)
@@ -155,19 +155,19 @@ private enum VoiceSampleEncoding: UInt8 {
 }
 
 /// Lock-free atomic telemetry shared between the RT `IOProc` and `controlQueue`.
-/// Pure value-type storage: zero ARC, zero locks, allocated once for the lifetime of `VoiceTapBridge`.
+/// Pure value-type storage: zero ARC, zero locks, allocated once for the lifetime of `AudioTapBridge`.
 private struct TapRTStats {
-    let callbackCount: VoiceRTAtomicUInt64
-    let nonZeroBlocks: VoiceRTAtomicUInt64
-    let totalFrames: VoiceRTAtomicUInt64
+    let callbackCount: AudioTapRTAtomicUInt64
+    let nonZeroBlocks: AudioTapRTAtomicUInt64
+    let totalFrames: AudioTapRTAtomicUInt64
 
     static func allocate() -> UnsafeMutablePointer<TapRTStats> {
         let ptr = UnsafeMutablePointer<TapRTStats>.allocate(capacity: 1)
         ptr.initialize(
             to: TapRTStats(
-                callbackCount: VoiceRTAtomicUInt64.allocate(initial: 0),
-                nonZeroBlocks: VoiceRTAtomicUInt64.allocate(initial: 0),
-                totalFrames: VoiceRTAtomicUInt64.allocate(initial: 0)
+                callbackCount: AudioTapRTAtomicUInt64.allocate(initial: 0),
+                nonZeroBlocks: AudioTapRTAtomicUInt64.allocate(initial: 0),
+                totalFrames: AudioTapRTAtomicUInt64.allocate(initial: 0)
             )
         )
         return ptr
@@ -199,7 +199,7 @@ private struct TapIoContext {
     let buffersByteOffset: Int
     let sampleRate: UInt32
     let generation: UInt32
-    let encoding: VoiceSampleEncoding
+    let encoding: AudioTapSampleEncoding
     let bytesPerSample: Int
     let timebaseNumer: UInt32
     let timebaseDenom: UInt32
@@ -208,7 +208,7 @@ private struct TapIoContext {
 // MARK: - Hard Real-Time Helpers (Zero Allocation / Zero Lock / Zero ARC / Zero Syscall)
 
 @inline(__always)
-private nonisolated func voiceClampUnit(_ v: Float) -> Float {
+private nonisolated func audioTapClampUnit(_ v: Float) -> Float {
     if v >= -1.0 && v <= 1.0 {
         return v
     } else if v > 1.0 {
@@ -221,7 +221,7 @@ private nonisolated func voiceClampUnit(_ v: Float) -> Float {
 }
 
 @inline(__always)
-private nonisolated func voiceHostTicksToNanos(_ ticks: UInt64, numer: UInt32, denom: UInt32) -> UInt64 {
+private nonisolated func audioTapHostTicksToNanos(_ ticks: UInt64, numer: UInt32, denom: UInt32) -> UInt64 {
     if numer == denom || denom == 0 {
         return ticks
     }
@@ -234,7 +234,7 @@ private nonisolated func voiceHostTicksToNanos(_ ticks: UInt64, numer: UInt32, d
 }
 
 @inline(__always)
-private nonisolated func voiceExtractTimestamp(
+private nonisolated func audioTapExtractTimestamp(
     inputTime: UnsafePointer<AudioTimeStamp>,
     nowTime: UnsafePointer<AudioTimeStamp>,
     numer: UInt32,
@@ -246,12 +246,12 @@ private nonisolated func voiceExtractTimestamp(
     } else {
         nowTicks = mach_absolute_time()
     }
-    let nowHostNs = voiceHostTicksToNanos(nowTicks, numer: numer, denom: denom)
+    let nowHostNs = audioTapHostTicksToNanos(nowTicks, numer: numer, denom: denom)
 
     let inFlags = inputTime.pointee.mFlags
     let hostTimeNs: UInt64
     if inFlags.contains(.hostTimeValid) && inputTime.pointee.mHostTime > 0 {
-        let inHostNs = voiceHostTicksToNanos(inputTime.pointee.mHostTime, numer: numer, denom: denom)
+        let inHostNs = audioTapHostTicksToNanos(inputTime.pointee.mHostTime, numer: numer, denom: denom)
         let skewNs = (inHostNs >= nowHostNs) ? (inHostNs - nowHostNs) : (nowHostNs - inHostNs)
         hostTimeNs = (skewNs <= kVoiceMaxTimestampSkewNs) ? inHostNs : nowHostNs
     } else {
@@ -270,22 +270,22 @@ private nonisolated func voiceExtractTimestamp(
 }
 
 @inline(__always)
-private nonisolated func voiceDecodeSample(
+private nonisolated func audioTapDecodeSample(
     _ base: UnsafeRawPointer,
     byteOffset: Int,
-    encoding: VoiceSampleEncoding
+    encoding: AudioTapSampleEncoding
 ) -> Float {
     switch encoding {
     case .float32LE:
-        return voiceClampUnit(base.loadUnaligned(fromByteOffset: byteOffset, as: Float.self))
+        return audioTapClampUnit(base.loadUnaligned(fromByteOffset: byteOffset, as: Float.self))
     case .float32BE:
         let bits = UInt32(bigEndian: base.loadUnaligned(fromByteOffset: byteOffset, as: UInt32.self))
-        return voiceClampUnit(Float(bitPattern: bits))
+        return audioTapClampUnit(Float(bitPattern: bits))
     case .float64LE:
-        return voiceClampUnit(Float(base.loadUnaligned(fromByteOffset: byteOffset, as: Double.self)))
+        return audioTapClampUnit(Float(base.loadUnaligned(fromByteOffset: byteOffset, as: Double.self)))
     case .float64BE:
         let bits = UInt64(bigEndian: base.loadUnaligned(fromByteOffset: byteOffset, as: UInt64.self))
-        return voiceClampUnit(Float(Double(bitPattern: bits)))
+        return audioTapClampUnit(Float(Double(bitPattern: bits)))
     case .int16LE:
         let v = base.loadUnaligned(fromByteOffset: byteOffset, as: Int16.self)
         return Float(v) * (1.0 / 32_768.0)
@@ -320,7 +320,7 @@ private nonisolated func voiceDecodeSample(
 }
 
 @inline(__always)
-private nonisolated func voiceRawAudioBuffers(
+private nonisolated func audioTapRawAudioBuffers(
     _ list: UnsafePointer<AudioBufferList>,
     buffersByteOffset: Int
 ) -> (UnsafePointer<AudioBuffer>, Int) {
@@ -335,7 +335,7 @@ private nonisolated func voiceRawAudioBuffers(
 
 /// Zero-allocation, zero-lock, zero-ARC Core Audio HAL IOProc for Tap-Only digital audio capture.
 /// Never gates on speaker mute or headphones: full-scale digital PCM always reaches Rust DSP.
-private nonisolated func voiceTapIOProc(
+private nonisolated func audioTapIOProc(
     _ inDevice: AudioObjectID,
     _ inNow: UnsafePointer<AudioTimeStamp>,
     _ inInputData: UnsafePointer<AudioBufferList>,
@@ -347,7 +347,7 @@ private nonisolated func voiceTapIOProc(
     guard let clientData = inClientData else { return noErr }
     let ctx = clientData.assumingMemoryBound(to: TapIoContext.self).pointee
 
-    let (buffers, bufCount) = voiceRawAudioBuffers(inInputData, buffersByteOffset: ctx.buffersByteOffset)
+    let (buffers, bufCount) = audioTapRawAudioBuffers(inInputData, buffersByteOffset: ctx.buffersByteOffset)
     guard bufCount > 0 else { return noErr }
 
     let bps = ctx.bytesPerSample
@@ -375,7 +375,7 @@ private nonisolated func voiceTapIOProc(
     }
     guard totalFrames > 0 else { return noErr }
 
-    let (baseHostNs, baseSampleTime) = voiceExtractTimestamp(
+    let (baseHostNs, baseSampleTime) = audioTapExtractTimestamp(
         inputTime: inInputTime,
         nowTime: inNow,
         numer: ctx.timebaseNumer,
@@ -410,13 +410,13 @@ private nonisolated func voiceTapIOProc(
                 let baseByte = frameOffset * bps
                 for i in 0..<chunkFrames {
                     let off = baseByte + i * bps
-                    let l = voiceDecodeSample(src0, byteOffset: off, encoding: enc)
-                    let r = voiceDecodeSample(src1, byteOffset: off, encoding: enc)
-                    let c = voiceDecodeSample(srcC, byteOffset: off, encoding: enc)
-                    let ls = voiceDecodeSample(srcLs, byteOffset: off, encoding: enc)
-                    let rs = voiceDecodeSample(srcRs, byteOffset: off, encoding: enc)
-                    let lOut = voiceClampUnit(0.60 * c + 0.50 * l + 0.16 * ls)
-                    let rOut = voiceClampUnit(0.60 * c + 0.50 * r + 0.16 * rs)
+                    let l = audioTapDecodeSample(src0, byteOffset: off, encoding: enc)
+                    let r = audioTapDecodeSample(src1, byteOffset: off, encoding: enc)
+                    let c = audioTapDecodeSample(srcC, byteOffset: off, encoding: enc)
+                    let ls = audioTapDecodeSample(srcLs, byteOffset: off, encoding: enc)
+                    let rs = audioTapDecodeSample(srcRs, byteOffset: off, encoding: enc)
+                    let lOut = audioTapClampUnit(0.60 * c + 0.50 * l + 0.16 * ls)
+                    let rOut = audioTapClampUnit(0.60 * c + 0.50 * r + 0.16 * rs)
                     left[i] = lOut
                     right[i] = rOut
                     if lOut != 0.0 || rOut != 0.0 { blockHasNonZero = true }
@@ -437,15 +437,15 @@ private nonisolated func voiceTapIOProc(
                 let baseByte = frameOffset * bps
                 for i in 0..<chunkFrames {
                     let off = baseByte + i * bps
-                    let l = voiceDecodeSample(src0, byteOffset: off, encoding: enc)
-                    let r = voiceDecodeSample(src1, byteOffset: off, encoding: enc)
-                    let c = voiceDecodeSample(srcC, byteOffset: off, encoding: enc)
-                    let ls = voiceDecodeSample(srcLs, byteOffset: off, encoding: enc)
-                    let rs = voiceDecodeSample(srcRs, byteOffset: off, encoding: enc)
-                    let lb = voiceDecodeSample(srcLb, byteOffset: off, encoding: enc)
-                    let rb = voiceDecodeSample(srcRb, byteOffset: off, encoding: enc)
-                    let lOut = voiceClampUnit(0.60 * c + 0.50 * l + 0.08 * (ls + lb))
-                    let rOut = voiceClampUnit(0.60 * c + 0.50 * r + 0.08 * (rs + rb))
+                    let l = audioTapDecodeSample(src0, byteOffset: off, encoding: enc)
+                    let r = audioTapDecodeSample(src1, byteOffset: off, encoding: enc)
+                    let c = audioTapDecodeSample(srcC, byteOffset: off, encoding: enc)
+                    let ls = audioTapDecodeSample(srcLs, byteOffset: off, encoding: enc)
+                    let rs = audioTapDecodeSample(srcRs, byteOffset: off, encoding: enc)
+                    let lb = audioTapDecodeSample(srcLb, byteOffset: off, encoding: enc)
+                    let rb = audioTapDecodeSample(srcRb, byteOffset: off, encoding: enc)
+                    let lOut = audioTapClampUnit(0.60 * c + 0.50 * l + 0.08 * (ls + lb))
+                    let rOut = audioTapClampUnit(0.60 * c + 0.50 * r + 0.08 * (rs + rb))
                     left[i] = lOut
                     right[i] = rOut
                     if lOut != 0.0 || rOut != 0.0 { blockHasNonZero = true }
@@ -454,8 +454,8 @@ private nonisolated func voiceTapIOProc(
                 let baseByte = frameOffset * 4
                 for i in 0..<chunkFrames {
                     let off = baseByte + i * 4
-                    let l = voiceClampUnit(src0.loadUnaligned(fromByteOffset: off, as: Float.self))
-                    let r = voiceClampUnit(src1.loadUnaligned(fromByteOffset: off, as: Float.self))
+                    let l = audioTapClampUnit(src0.loadUnaligned(fromByteOffset: off, as: Float.self))
+                    let r = audioTapClampUnit(src1.loadUnaligned(fromByteOffset: off, as: Float.self))
                     left[i] = l
                     right[i] = r
                     if l != 0.0 || r != 0.0 { blockHasNonZero = true }
@@ -465,12 +465,12 @@ private nonisolated func voiceTapIOProc(
                 let baseByte = frameOffset * bps
                 for i in 0..<chunkFrames {
                     let off = baseByte + i * bps
-                    let l = voiceDecodeSample(src0, byteOffset: off, encoding: enc)
-                    let r = voiceDecodeSample(src1, byteOffset: off, encoding: enc)
+                    let l = audioTapDecodeSample(src0, byteOffset: off, encoding: enc)
+                    let r = audioTapDecodeSample(src1, byteOffset: off, encoding: enc)
                     if let rawCPtr = rawC {
-                        let c = voiceDecodeSample(UnsafeRawPointer(rawCPtr), byteOffset: off, encoding: enc)
-                        let lOut = voiceClampUnit(0.60 * c + 0.50 * l)
-                        let rOut = voiceClampUnit(0.60 * c + 0.50 * r)
+                        let c = audioTapDecodeSample(UnsafeRawPointer(rawCPtr), byteOffset: off, encoding: enc)
+                        let lOut = audioTapClampUnit(0.60 * c + 0.50 * l)
+                        let rOut = audioTapClampUnit(0.60 * c + 0.50 * r)
                         left[i] = lOut
                         right[i] = rOut
                         if lOut != 0.0 || rOut != 0.0 { blockHasNonZero = true }
@@ -487,8 +487,8 @@ private nonisolated func voiceTapIOProc(
                 let baseByte = frameOffset * 8
                 for i in 0..<chunkFrames {
                     let off = baseByte + i * 8
-                    let l = voiceClampUnit(src0.loadUnaligned(fromByteOffset: off, as: Float.self))
-                    let r = voiceClampUnit(src0.loadUnaligned(fromByteOffset: off + 4, as: Float.self))
+                    let l = audioTapClampUnit(src0.loadUnaligned(fromByteOffset: off, as: Float.self))
+                    let r = audioTapClampUnit(src0.loadUnaligned(fromByteOffset: off + 4, as: Float.self))
                     left[i] = l
                     right[i] = r
                     if l != 0.0 || r != 0.0 { blockHasNonZero = true }
@@ -497,13 +497,13 @@ private nonisolated func voiceTapIOProc(
                 // ITU-R BS.775 5.1 interleaved (L, R, C, LFE, Ls, Rs).
                 var rowByte = frameOffset * stride0
                 for i in 0..<chunkFrames {
-                    let l = voiceDecodeSample(src0, byteOffset: rowByte, encoding: enc)
-                    let r = voiceDecodeSample(src0, byteOffset: rowByte + bps, encoding: enc)
-                    let c = voiceDecodeSample(src0, byteOffset: rowByte + 2 * bps, encoding: enc)
-                    let ls = voiceDecodeSample(src0, byteOffset: rowByte + 4 * bps, encoding: enc)
-                    let rs = voiceDecodeSample(src0, byteOffset: rowByte + 5 * bps, encoding: enc)
-                    let lOut = voiceClampUnit(0.60 * c + 0.50 * l + 0.16 * ls)
-                    let rOut = voiceClampUnit(0.60 * c + 0.50 * r + 0.16 * rs)
+                    let l = audioTapDecodeSample(src0, byteOffset: rowByte, encoding: enc)
+                    let r = audioTapDecodeSample(src0, byteOffset: rowByte + bps, encoding: enc)
+                    let c = audioTapDecodeSample(src0, byteOffset: rowByte + 2 * bps, encoding: enc)
+                    let ls = audioTapDecodeSample(src0, byteOffset: rowByte + 4 * bps, encoding: enc)
+                    let rs = audioTapDecodeSample(src0, byteOffset: rowByte + 5 * bps, encoding: enc)
+                    let lOut = audioTapClampUnit(0.60 * c + 0.50 * l + 0.16 * ls)
+                    let rOut = audioTapClampUnit(0.60 * c + 0.50 * r + 0.16 * rs)
                     left[i] = lOut
                     right[i] = rOut
                     if lOut != 0.0 || rOut != 0.0 { blockHasNonZero = true }
@@ -513,15 +513,15 @@ private nonisolated func voiceTapIOProc(
                 // 7.1 interleaved (L, R, C, LFE, Ls, Rs, Lb, Rb).
                 var rowByte = frameOffset * stride0
                 for i in 0..<chunkFrames {
-                    let l = voiceDecodeSample(src0, byteOffset: rowByte, encoding: enc)
-                    let r = voiceDecodeSample(src0, byteOffset: rowByte + bps, encoding: enc)
-                    let c = voiceDecodeSample(src0, byteOffset: rowByte + 2 * bps, encoding: enc)
-                    let ls = voiceDecodeSample(src0, byteOffset: rowByte + 4 * bps, encoding: enc)
-                    let rs = voiceDecodeSample(src0, byteOffset: rowByte + 5 * bps, encoding: enc)
-                    let lb = voiceDecodeSample(src0, byteOffset: rowByte + 6 * bps, encoding: enc)
-                    let rb = voiceDecodeSample(src0, byteOffset: rowByte + 7 * bps, encoding: enc)
-                    let lOut = voiceClampUnit(0.60 * c + 0.50 * l + 0.08 * (ls + lb))
-                    let rOut = voiceClampUnit(0.60 * c + 0.50 * r + 0.08 * (rs + rb))
+                    let l = audioTapDecodeSample(src0, byteOffset: rowByte, encoding: enc)
+                    let r = audioTapDecodeSample(src0, byteOffset: rowByte + bps, encoding: enc)
+                    let c = audioTapDecodeSample(src0, byteOffset: rowByte + 2 * bps, encoding: enc)
+                    let ls = audioTapDecodeSample(src0, byteOffset: rowByte + 4 * bps, encoding: enc)
+                    let rs = audioTapDecodeSample(src0, byteOffset: rowByte + 5 * bps, encoding: enc)
+                    let lb = audioTapDecodeSample(src0, byteOffset: rowByte + 6 * bps, encoding: enc)
+                    let rb = audioTapDecodeSample(src0, byteOffset: rowByte + 7 * bps, encoding: enc)
+                    let lOut = audioTapClampUnit(0.60 * c + 0.50 * l + 0.08 * (ls + lb))
+                    let rOut = audioTapClampUnit(0.60 * c + 0.50 * r + 0.08 * (rs + rb))
                     left[i] = lOut
                     right[i] = rOut
                     if lOut != 0.0 || rOut != 0.0 { blockHasNonZero = true }
@@ -530,12 +530,12 @@ private nonisolated func voiceTapIOProc(
             } else {
                 var rowByte = frameOffset * stride0
                 for i in 0..<chunkFrames {
-                    let l = voiceDecodeSample(src0, byteOffset: rowByte, encoding: enc)
-                    let r = voiceDecodeSample(src0, byteOffset: rowByte + bps, encoding: enc)
+                    let l = audioTapDecodeSample(src0, byteOffset: rowByte, encoding: enc)
+                    let r = audioTapDecodeSample(src0, byteOffset: rowByte + bps, encoding: enc)
                     if ch0 >= 3 {
-                        let c = voiceDecodeSample(src0, byteOffset: rowByte + 2 * bps, encoding: enc)
-                        let lOut = voiceClampUnit(0.60 * c + 0.50 * l)
-                        let rOut = voiceClampUnit(0.60 * c + 0.50 * r)
+                        let c = audioTapDecodeSample(src0, byteOffset: rowByte + 2 * bps, encoding: enc)
+                        let lOut = audioTapClampUnit(0.60 * c + 0.50 * l)
+                        let rOut = audioTapClampUnit(0.60 * c + 0.50 * r)
                         left[i] = lOut
                         right[i] = rOut
                         if lOut != 0.0 || rOut != 0.0 { blockHasNonZero = true }
@@ -553,14 +553,14 @@ private nonisolated func voiceTapIOProc(
             if enc == .float32LE {
                 let baseByte = frameOffset * 4
                 for i in 0..<chunkFrames {
-                    let s = voiceClampUnit(src0.loadUnaligned(fromByteOffset: baseByte + i * 4, as: Float.self))
+                    let s = audioTapClampUnit(src0.loadUnaligned(fromByteOffset: baseByte + i * 4, as: Float.self))
                     left[i] = s
                     if s != 0.0 { blockHasNonZero = true }
                 }
             } else {
                 let baseByte = frameOffset * bps
                 for i in 0..<chunkFrames {
-                    let s = voiceDecodeSample(src0, byteOffset: baseByte + i * bps, encoding: enc)
+                    let s = audioTapDecodeSample(src0, byteOffset: baseByte + i * bps, encoding: enc)
                     left[i] = s
                     if s != 0.0 { blockHasNonZero = true }
                 }
@@ -578,7 +578,7 @@ private nonisolated func voiceTapIOProc(
             chunkSampleTime = baseSampleTime + Double(frameOffset)
         }
 
-        es_audio_push_voice_system(
+        stenel_audio_push_system_audio(
             ctx.coreHandle,
             UnsafePointer(left),
             rightOutPtr,
@@ -619,10 +619,10 @@ private enum CaptureTargetSpec: Equatable, Sendable {
 
     static func parse(mode: UInt32, filterJSON: String?) -> CaptureTargetSpec {
         switch mode {
-        case UInt32(ES_TARGET_BUNDLE_IDS):
+        case UInt32(STENEL_TARGET_BUNDLE_IDS):
             let ids = parseStringArrayJSON(filterJSON)
             return .bundleIDs(ids)
-        case UInt32(ES_TARGET_PIDS):
+        case UInt32(STENEL_TARGET_PIDS):
             let pids = parsePIDArrayJSON(filterJSON)
             return .pids(pids)
         default:
@@ -682,16 +682,16 @@ private let responsiblePIDFunction: ResponsibilityFn? = {
     return unsafeBitCast(sym, to: ResponsibilityFn.self)
 }()
 
-// MARK: - VoiceTapBridge (Tap-Only Single-Source Capture Shell, Zero Microphone API)
+// MARK: - AudioTapBridge (Tap-Only Single-Source Capture Shell, Zero Microphone API)
 
-final class VoiceTapBridge: @unchecked Sendable {
+final class AudioTapBridge: @unchecked Sendable {
     static let selfBundleID: String =
-        Bundle.main.bundleIdentifier ?? "com.dragonshock.emacs-speech.helper"
+        Bundle.main.bundleIdentifier ?? "com.dragonshock.stenel.helper"
 
     /// Serial control queue owning all Core Audio object creation, property updates,
     /// listeners, timers, App Nap activity token, and teardown. Never blocks HAL or Rust threads.
     private let controlQueue = DispatchQueue(
-        label: "com.dragonshock.emacs-speech.helper.voice-tap-control",
+        label: "com.dragonshock.stenel.helper.audio-tap-control",
         qos: .userInitiated
     )
 
@@ -776,7 +776,7 @@ final class VoiceTapBridge: @unchecked Sendable {
         TapRTStats.deallocate(rtStats)
     }
 
-    // MARK: - Non-Blocking Control Entry Points (Called From SpeechAudioCoordinator)
+    // MARK: - Non-Blocking Control Entry Points (Called From StenelAudioCoordinator)
 
     func requestStartCapture(targetMode: UInt32, targetFilterJSON: String?) {
         let spec = CaptureTargetSpec.parse(mode: targetMode, filterJSON: targetFilterJSON)
@@ -805,7 +805,7 @@ final class VoiceTapBridge: @unchecked Sendable {
     }
 
     /// Synchronously stops capture and removes all HAL listeners without marking the bridge
-    /// permanently shut down, allowing seamless `voice <-> meeting` switching in the 60 s window.
+    /// permanently shut down, allowing seamless `audio-tap <-> mic` switching in the 60 s window.
     func stopForModeSwitchSynchronously() {
         controlQueue.sync {
             stopCaptureOnControlQueue()
@@ -824,7 +824,7 @@ final class VoiceTapBridge: @unchecked Sendable {
     }
 
     /// Synchronously stops IOProc, removes all HAL listeners, destroys tap/aggregate,
-    /// and releases App Nap assertion BEFORE `es_core_destroy` frees the Rust handle.
+    /// and releases App Nap assertion BEFORE `stenel_core_destroy` frees the Rust handle.
     func stopCaptureSynchronously() {
         controlQueue.sync {
             shuttingDown = true
@@ -917,9 +917,9 @@ final class VoiceTapBridge: @unchecked Sendable {
                     reuseUUID: uuid
                 )
                 if applyHotTapDescriptionUpdate(tapID: tapID, description: desc) == noErr {
-                    es_audio_report_voice_stream_event(handle, UInt32(ES_STREAM_EVENT_TARGETS_UPDATED), generation)
+                    stenel_audio_report_stream_event(handle, UInt32(STENEL_STREAM_EVENT_TARGETS_UPDATED), generation)
                     if wasWaiting {
-                        es_audio_report_voice_stream_event(handle, UInt32(ES_STREAM_EVENT_RESUMED), generation)
+                        stenel_audio_report_stream_event(handle, UInt32(STENEL_STREAM_EVENT_RESUMED), generation)
                     }
                     return
                 }
@@ -986,9 +986,9 @@ final class VoiceTapBridge: @unchecked Sendable {
             if status == noErr {
                 waitingForTarget = false
                 resetSilentZeroTrackingOnControlQueue(clearRemoteSuspected: true)
-                es_audio_report_voice_stream_event(handle, UInt32(ES_STREAM_EVENT_TARGETS_UPDATED), generation)
+                stenel_audio_report_stream_event(handle, UInt32(STENEL_STREAM_EVENT_TARGETS_UPDATED), generation)
                 if wasWaiting {
-                    es_audio_report_voice_stream_event(handle, UInt32(ES_STREAM_EVENT_RESUMED), generation)
+                    stenel_audio_report_stream_event(handle, UInt32(STENEL_STREAM_EVENT_RESUMED), generation)
                 }
                 return
             }
@@ -1007,7 +1007,7 @@ final class VoiceTapBridge: @unchecked Sendable {
         resetSilentZeroTrackingOnControlQueue(clearRemoteSuspected: true)
 
         if !initialStart {
-            es_audio_report_voice_stream_event(handle, UInt32(ES_STREAM_EVENT_PAUSED), generation)
+            stenel_audio_report_stream_event(handle, UInt32(STENEL_STREAM_EVENT_PAUSED), generation)
         }
 
         switch target {
@@ -1053,7 +1053,7 @@ final class VoiceTapBridge: @unchecked Sendable {
         case .globalExcludeSelf:
             let selfObjects = resolveSelfProcessObjectIDs()
             desc = CATapDescription(stereoGlobalTapButExcludeProcesses: selfObjects)
-            desc.name = "EmacsSpeechVoiceGlobalTap"
+            desc.name = "StenelAudioGlobalTap"
             desc.isExclusive = true
             desc.isMono = false
             desc.isMixdown = true
@@ -1064,7 +1064,7 @@ final class VoiceTapBridge: @unchecked Sendable {
             }
         case .bundleIDs(let bundleIDs):
             desc = CATapDescription(stereoMixdownOfProcesses: matchedWhitelistObjects)
-            desc.name = "EmacsSpeechVoiceTargetTap"
+            desc.name = "StenelAudioTargetTap"
             desc.isExclusive = false
             desc.isMono = false
             desc.isMixdown = true
@@ -1079,7 +1079,7 @@ final class VoiceTapBridge: @unchecked Sendable {
             }
         case .pids:
             desc = CATapDescription(stereoMixdownOfProcesses: matchedWhitelistObjects)
-            desc.name = "EmacsSpeechVoicePidTap"
+            desc.name = "StenelAudioPidTap"
             desc.isExclusive = false
             desc.isMono = false
             desc.isMixdown = true
@@ -1124,7 +1124,7 @@ final class VoiceTapBridge: @unchecked Sendable {
             tapID: newTapID,
             fallbackUUID: tapDesc.uuid.uuidString
         ),
-            let fmt = VoiceSampleEncoding.classify(tapASBD)
+            let fmt = AudioTapSampleEncoding.classify(tapASBD)
         else {
             reportError(
                 code: "audio_device_error",
@@ -1152,7 +1152,7 @@ final class VoiceTapBridge: @unchecked Sendable {
         installTopologyListenersOnControlQueue()
 
         if emitRebuildEvent {
-            es_audio_report_voice_stream_event(handle, UInt32(ES_STREAM_EVENT_TOPOLOGY_REBUILD), generation)
+            stenel_audio_report_stream_event(handle, UInt32(STENEL_STREAM_EVENT_TOPOLOGY_REBUILD), generation)
         }
         return true
     }
@@ -1161,17 +1161,17 @@ final class VoiceTapBridge: @unchecked Sendable {
         handle: OpaquePointer,
         tapUID: String,
         tapASBD: AudioStreamBasicDescription,
-        fmt: (encoding: VoiceSampleEncoding, bytesPerSample: Int, isNonInterleaved: Bool, channels: Int),
+        fmt: (encoding: AudioTapSampleEncoding, bytesPerSample: Int, isNonInterleaved: Bool, channels: Int),
         includeMainOutputSubDevice: Bool
     ) -> Bool {
-        let aggUID = "com.dragonshock.emacs-speech.helper.voice-tap.\(UUID().uuidString)"
+        let aggUID = "com.dragonshock.stenel.helper.audio-tap.\(UUID().uuidString)"
         let subTapConfig: [String: Any] = [
             kAudioSubTapUIDKey: tapUID,
             kAudioSubTapDriftCompensationKey: 1,
         ]
 
         var aggDesc: [String: Any] = [
-            kAudioAggregateDeviceNameKey: "EmacsSpeechVoiceTap",
+            kAudioAggregateDeviceNameKey: "StenelAudioTap",
             kAudioAggregateDeviceUIDKey: aggUID,
             kAudioAggregateDeviceIsPrivateKey: 1 as CFNumber,
             // CRITICAL: `tapautostart = 0` ensures IOProc runs immediately even before playback starts.
@@ -1244,7 +1244,7 @@ final class VoiceTapBridge: @unchecked Sendable {
         var newIOProcID: AudioDeviceIOProcID?
         let procStatus = AudioDeviceCreateIOProcID(
             newAggID,
-            voiceTapIOProc,
+            audioTapIOProc,
             UnsafeMutableRawPointer(ctxPtr),
             &newIOProcID
         )
@@ -1379,8 +1379,8 @@ final class VoiceTapBridge: @unchecked Sendable {
         if ok {
             startSilentZeroMonitorOnControlQueue()
             if reason == "target_restarted" {
-                es_audio_report_voice_stream_event(handle, UInt32(ES_STREAM_EVENT_TARGETS_UPDATED), generation)
-                es_audio_report_voice_stream_event(handle, UInt32(ES_STREAM_EVENT_RESUMED), generation)
+                stenel_audio_report_stream_event(handle, UInt32(STENEL_STREAM_EVENT_TARGETS_UPDATED), generation)
+                stenel_audio_report_stream_event(handle, UInt32(STENEL_STREAM_EVENT_RESUMED), generation)
             }
             return
         }
@@ -1611,7 +1611,7 @@ final class VoiceTapBridge: @unchecked Sendable {
         if silentZeroSuspected {
             silentZeroSuspected = false
             if clearRemoteSuspected, !shuttingDown, let handle = coreHandle {
-                es_audio_report_tcc(handle, ES_TCC_MIC_UNKNOWN, 0, nil)
+                stenel_audio_report_tcc(handle, STENEL_TCC_MIC_UNKNOWN, 0, nil)
             }
         }
     }
@@ -1627,7 +1627,7 @@ final class VoiceTapBridge: @unchecked Sendable {
 
         let callbacks = rtStats.pointee.callbackCount.load()
         let nonZero = rtStats.pointee.nonZeroBlocks.load()
-        let nowNs = voiceHostTicksToNanos(mach_absolute_time(), numer: timebaseNumer, denom: timebaseDenom)
+        let nowNs = audioTapHostTicksToNanos(mach_absolute_time(), numer: timebaseNumer, denom: timebaseDenom)
 
         // Immediate auto-clear upon observing any non-zero digital PCM sample.
         if nonZero > lastObservedNonZeroBlocks {
@@ -1636,7 +1636,7 @@ final class VoiceTapBridge: @unchecked Sendable {
             silentZeroStartNs = 0
             if silentZeroSuspected {
                 silentZeroSuspected = false
-                es_audio_report_tcc(handle, ES_TCC_MIC_UNKNOWN, 0, nil)
+                stenel_audio_report_tcc(handle, STENEL_TCC_MIC_UNKNOWN, 0, nil)
             }
             return
         }
@@ -1657,9 +1657,9 @@ final class VoiceTapBridge: @unchecked Sendable {
                 if !silentZeroSuspected || cooldownElapsed {
                     silentZeroSuspected = true
                     lastSilentZeroAlarmNs = nowNs
-                    let reason = "检测到活跃播放进程但连续 >=3s 收到全零帧，请排查：(1) 系统设置→隐私与安全性→录屏与系统录音（仅系统录音 TCC）未授权 Emacs Speech Helper；(2) 白名单目标未发声或未命中浏览器音频子进程（如 Chrome AudioService / Safari WebKit.GPU）；(3) 当前视频流处于受保护媒体（DRM）音频静默通道"
+                    let reason = "检测到活跃播放进程但连续 >=3s 收到全零帧，请排查：(1) 系统设置→隐私与安全性→录屏与系统录音（仅系统录音 TCC）未授权 Stenel Helper；(2) 白名单目标未发声或未命中浏览器音频子进程（如 Chrome AudioService / Safari WebKit.GPU）；(3) 当前视频流处于受保护媒体（DRM）音频静默通道"
                     reason.withCString { ptr in
-                        es_audio_report_tcc(handle, ES_TCC_MIC_UNKNOWN, 1, ptr)
+                        stenel_audio_report_tcc(handle, STENEL_TCC_MIC_UNKNOWN, 1, ptr)
                     }
                 }
             }
@@ -1755,7 +1755,7 @@ final class VoiceTapBridge: @unchecked Sendable {
         }
 
         jsonString.withCString { ptr in
-            es_audio_report_processes(handle, ptr)
+            stenel_audio_report_processes(handle, ptr)
         }
     }
 
@@ -2195,7 +2195,7 @@ final class VoiceTapBridge: @unchecked Sendable {
         let fatalFlag: Int32 = fatal ? 1 : 0
         code.withCString { codePtr in
             message.withCString { msgPtr in
-                es_audio_report_error(handle, codePtr, fatalFlag, msgPtr)
+                stenel_audio_report_error(handle, codePtr, fatalFlag, msgPtr)
             }
         }
     }

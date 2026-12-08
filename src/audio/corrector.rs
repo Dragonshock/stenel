@@ -2124,7 +2124,7 @@ async fn execute_batch_correction_http(
             Ok(content) => return Ok(content),
             Err(CorrectorHttpError::Transient(msg)) if attempt < max_attempts => {
                 eprintln!(
-                    "emacs-video-sub-corrector: transient failure retrying ({attempt}/{max_attempts}, backoff={}ms): {msg}",
+                    "stenel-audio-corrector: transient failure retrying ({attempt}/{max_attempts}, backoff={}ms): {msg}",
                     CORRECTOR_RETRY_BACKOFF.as_millis()
                 );
                 tokio::select! {
@@ -2271,7 +2271,7 @@ impl CorrectorHandle {
 
         if let Some((evicted_seg, has_cloud, queue_len)) = evicted_log {
             eprintln!(
-                "emacs-video-sub-corrector: queue overflow evicted oldest segment_id={evicted_seg} (queue_len={queue_len}, capacity={CORRECTOR_QUEUE_CAPACITY}, incoming={seg_for_ctx}, has_cloud_refinement={has_cloud})"
+                "stenel-audio-corrector: queue overflow evicted oldest segment_id={evicted_seg} (queue_len={queue_len}, capacity={CORRECTOR_QUEUE_CAPACITY}, incoming={seg_for_ctx}, has_cloud_refinement={has_cloud})"
             );
         }
 
@@ -2564,7 +2564,7 @@ impl CorrectorActor {
                         item.peak_speech_prob,
                     ) {
                         eprintln!(
-                            "emacs-video-sub-corrector: deterministic watermark pre-check dropped {} ({kind:?})",
+                            "stenel-audio-corrector: deterministic watermark pre-check dropped {} ({kind:?})",
                             item.segment_id
                         );
                         {
@@ -2770,7 +2770,7 @@ impl CorrectorActor {
                         }
                         Err(CorrectorHttpError::BadRequest(message)) => {
                             eprintln!(
-                                "emacs-video-sub-corrector: bad request after fallback (batch={}): {message}",
+                                "stenel-audio-corrector: bad request after fallback (batch={}): {message}",
                                 outcome.batch_label
                             );
                             let _ = event_tx.send(CorrectorEvent::Error {
@@ -2786,7 +2786,7 @@ impl CorrectorActor {
                             let cd_ms = retry_after_ms.unwrap_or(self.default_rate_limit_cooldown_ms);
                             record_cooldown(&self.cooldown_until_ms, cd_ms);
                             eprintln!(
-                                "emacs-video-sub-corrector: rate limited (batch={}, cooldown_ms={cd_ms}): {message}",
+                                "stenel-audio-corrector: rate limited (batch={}, cooldown_ms={cd_ms}): {message}",
                                 outcome.batch_label
                             );
                             if emit_batch_fallback(&event_tx, outcome.items).await.is_err() {
@@ -2795,7 +2795,7 @@ impl CorrectorActor {
                         }
                         Err(CorrectorHttpError::Unreachable(message)) => {
                             eprintln!(
-                                "emacs-video-sub-corrector: unreachable (batch={}): {message}",
+                                "stenel-audio-corrector: unreachable (batch={}): {message}",
                                 outcome.batch_label
                             );
                             if health != CorrectorHealth::Degraded {
@@ -2813,7 +2813,7 @@ impl CorrectorActor {
                         }
                         Err(CorrectorHttpError::Transient(message)) => {
                             eprintln!(
-                                "emacs-video-sub-corrector: transient error exhausted retries (batch={}): {message}",
+                                "stenel-audio-corrector: transient error exhausted retries (batch={}): {message}",
                                 outcome.batch_label
                             );
                             if emit_batch_fallback(&event_tx, outcome.items).await.is_err() {
@@ -2893,7 +2893,7 @@ impl CorrectorActor {
                     })
                     .count();
                 eprintln!(
-                    "emacs-video-sub-corrector: cancelled with {} unfinished item(s) ({cloud_count} with cloud refinement); flushing source fallbacks before exit",
+                    "stenel-audio-corrector: cancelled with {} unfinished item(s) ({cloud_count} with cloud refinement); flushing source fallbacks before exit",
                     flush_items.len()
                 );
             }
@@ -2958,7 +2958,7 @@ async fn emit_llm_batch_verdicts(
             }
             None => {
                 eprintln!(
-                    "emacs-video-sub-corrector: batch response missing {}; falling back to source",
+                    "stenel-audio-corrector: batch response missing {}; falling back to source",
                     item.segment_id
                 );
                 GuardrailVerdict::Unchanged
@@ -2992,7 +2992,7 @@ async fn emit_llm_batch_verdicts(
             }
             GuardrailVerdict::Discard(kind) => {
                 eprintln!(
-                    "emacs-video-sub-corrector: verified watermark hallucination dropped {} ({kind:?})",
+                    "stenel-audio-corrector: verified watermark hallucination dropped {} ({kind:?})",
                     item.segment_id
                 );
                 {
@@ -3023,7 +3023,7 @@ async fn emit_llm_batch_verdicts(
             }
             GuardrailVerdict::Rejected(reason) => {
                 eprintln!(
-                    "emacs-video-sub-corrector: guardrail blocked {}: {reason:?}",
+                    "stenel-audio-corrector: guardrail blocked {}: {reason:?}",
                     item.segment_id
                 );
                 emit_source_fallback(

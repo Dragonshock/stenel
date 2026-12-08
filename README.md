@@ -1,131 +1,279 @@
-# emacs-speech
+# stenel
 
-Unified macOS (Apple Silicon) real-time speech & system audio transcription package for Emacs, backed by a single hidden multi-mode helper bundle (`EmacsSpeechHelper.app`):
+`stenel` 是 macOS（Apple Silicon）上的**实时语音转写包**：把麦克风或系统音频的识别结果，**就地写入你当前正在编辑的 Emacs 缓冲区**，并以三方合并（3-way merge）的方式让你逐块采纳/拒绝纠错建议。
 
-- **`emacs-voice`**: Tap-Only host/system audio capture (zero microphone APIs) with GTCRN denoising sidechain, streaming Paraformer INT8 preview, cloud ASR refinement, and cross-sentence LLM subtitle correction.
-- **`emacs-meeting`**: Physical microphone HAL capture + isolated Process Tap speaker reference with WebRTC AEC3 echo cancellation, streaming Paraformer INT8 preview, and meeting-domain LLM correction.
-- **Zero Emacs startup overhead**: pure Elisp autoloaded commands (`:defer t`), zero `:pre-build`, and automatic 60 s idle helper self-exit back to 0 background processes / 0 MB RSS.
-- **Spotlight & Alfred invisible**: built strictly inside `.noindex` directories (`build.noindex/`, `dist.noindex/`) and installed into `~/.config/emacs/var/emacs-speech.noindex/EmacsSpeechHelper.app` with `LSUIElement = true`.
+- **`stenel-mic`**：物理麦克风 HAL 采集 + 独立进程音频 Tap 作为回声参考 + WebRTC **AEC3** 回声消除，48 kHz 全链路。
+- **`stenel-audio`**：全局系统音频（视频/浏览器/播放器）采集，**Tap-Only、零麦克风 API**，GTCRN 降噪侧链。
+- **`stenel-app`**：从当前正在发声的进程里挑一个 App 定向采集（同样零麦克风 API）。
+- **就地三方合并**：流式本地 Paraformer INT8 预览 + 云端 ASR 精修 + 领域 LLM 纠错，差异以 hunk 形式叠加在原位文本上，`M-x stenel-accept-hunk` 逐块定稿。
+- **0 ms 启动开销**：纯 Elisp autoload 命令，无 `:pre-build`、无 `load` 期副作用、零默认键位。
+- **不可见**：Helper 只装在 `.noindex` 目录中（Spotlight/Alfred 不索引），`LSUIElement = true`（Dock 无图标）。
+- **零常驻**：空闲 **60 秒**自动退出，退出后 **0 个后台进程 / 0 MB RSS**。
 
-## Requirements
+## 系统要求
 
-- macOS 14.2+ on Apple Silicon (`arm64`)
-- Emacs 29+ / 31+ on macOS
-- Optional (for local source builds): Rust toolchain (`cargo`), Xcode Command Line Tools (`swiftc`)
+| 项 | 要求 |
+| --- | --- |
+| 操作系统 | macOS **14.2+**（Core Audio Process Tap API 下限） |
+| 芯片 | Apple Silicon（`arm64`） |
+| 编辑器 | GNU Emacs **31+**（macOS 原生窗口版） |
+| 可选（源码构建） | Rust 工具链、Xcode Command Line Tools（`swiftc`）、Python 3 |
 
-## Quick Install
+`*BSD`/Linux/Windows 不受支持：`stenel-*` 命令在非 `darwin` 系统上会直接 `user-error` 报错。
 
-### 1. Emacs Configuration (`straight.el` + `use-package`, 0 ms startup cost)
+## 安装
+
+### 1. Emacs 配置（`straight.el` + `use-package`）
 
 ```elisp
 (when (eq system-type 'darwin)
-  (straight-use-package
-   '(emacs-speech
-     :type git
-     :host github
-     :repo "Dragonshock/emacs-speech"
-     :files (:defaults "assets.sha256" "scripts" "bundle")))
-
-  (use-package emacs-voice
-    :straight nil
-    :defer t
-    :commands (emacs-voice-start
-               emacs-voice-start-for-app
-               emacs-voice-stop
-               emacs-voice-toggle))
-
-  (use-package emacs-meeting
-    :straight nil
-    :defer t
-    :commands (emacs-meeting-start
-               emacs-meeting-stop
-               emacs-meeting-toggle))
-
-  (use-package emacs-speech-merge
-    :straight nil
-    :defer t
-    :commands (emacs-speech-accept-hunk
-               emacs-speech-reject-hunk
-               emacs-speech-accept-clean-hunks
-               emacs-speech-reject-segment
-               emacs-speech-next-hunk
-               emacs-speech-prev-hunk))
-
-  (use-package emacs-speech-install
-    :straight nil
-    :defer t
-    :commands (emacs-speech-install
-               emacs-speech-build-from-source
-               emacs-speech-doctor)))
+  (use-package stenel
+    :straight (:type git
+               :host github
+               :repo "Dragonshock/stenel"
+               :files (:defaults "scripts" "bundle" "assets.sha256"))
+    :commands (stenel-mic
+               stenel-audio
+               stenel-app
+               stenel-stop
+               stenel-toggle
+               stenel-accept-hunk
+               stenel-reject-hunk
+               stenel-accept-clean-hunks
+               stenel-reject-segment
+               stenel-next-hunk
+               stenel-prev-hunk
+               stenel-install
+               stenel-build-from-source
+               stenel-doctor)))
 ```
 
-### 2. Install Prebuilt Helper & Models
+说明：
+
+- **零 `:pre-build`**：拉取仓库时不会编译任何东西，启动 Emacs 也不会加载 Rust/Swift 产物。
+- **零默认键位**：包内不定义 `global-set-key`、不定义 minor mode，需要你自己绑：
+
+  ```elisp
+  (keymap-set global-map "C-c s m" #'stenel-mic)
+  (keymap-set global-map "C-c s a" #'stenel-audio)
+  (keymap-set global-map "C-c s s" #'stenel-stop)
+  ```
+
+### 2. 首次安装（两种方式，二选一）
+
+**方式 A：在 Emacs 里**
+
+```
+M-x stenel-install
+```
+
+会下载并校验 Release 里的 `StenelHelper.app`（含 SHA-256 校验）、准备 ONNX 模型，然后自动 `codesign`。
+
+**方式 B：命令行**
 
 ```bash
-# Download verified Release tarball + models (reuses matching local models via hard/symlink)
+# 完整安装：Helper 应用 + 全部模型
 ./scripts/install.sh
 
-# Only download/verify models into ${XDG_DATA_HOME:-~/.local/share}/emacs-speech/models
+# 只装/校验模型（Helper 已就绪、或只想预热模型缓存）
 ./scripts/install.sh --models-only
 
-# Fall back to local source build if a prebuilt Release tarball is not yet available
+# Release 还没发布时：回退到本地源码构建
 ./scripts/install.sh --source-fallback
 ```
 
-`install.sh` checks `~/Library/Application Support/EmacsMeetingHelper/models` and `~/Library/Application Support/EmacsVideoSubHelper/models` before downloading; hash-matching files are hard-linked (or symlinked across volumes) with zero duplicate download.
-
-### 3. Build From Source (First-Class Local Build)
+常用可选项：
 
 ```bash
-# Fetch sherpa-onnx v2.0.3 arm64 static libraries (skipped automatically if already vendored)
-./scripts/fetch-sherpa-onnx.sh
-
-# Build inside build.noindex/ and atomically install into ~/.config/emacs/var/emacs-speech.noindex/
-./scripts/build-app.sh --install
-
-# Build and package release tarball + .sha256 inside dist.noindex/
-./scripts/build-app.sh --release-tarball
+./scripts/install.sh --install-dir "$HOME/.config/emacs/var/stenel.noindex" \
+                     --models-dir  "${XDG_DATA_HOME:-$HOME/.local/share}/stenel/models" \
+                     --verify-only
 ```
 
-Static library resolution order: `SHERPA_ONNX_VENDOR_DIR` -> `vendor/sherpa-onnx` -> `../v1/helper/vendor/sherpa-onnx`.
+模型复用：`install.sh` 会先在你机器上找**哈希一致**的旧模型（先查 `${XDG_DATA_HOME:-$HOME/.local/share}/emacs-speech/models`，再查 `~/Library/Application Support/EmacsVideoSubHelper/models`、`~/Library/Application Support/EmacsMeetingHelper/models`，以及仓库内的 `assets/`），命中就用硬链接（跨卷时退化为软链接）接入，**0 重复下载**。
 
-## Stable Local Code Signing (Preserves macOS TCC Grants)
+### 3. 云端凭据（可选，缺失也能用）
 
-Ad-hoc signatures (`-`) change their CDHash on every rebuild, which can require re-granting macOS Microphone / System Audio Recording permissions. Create a reusable local Keychain certificate once:
+创建 `~/.config/stenel/credentials.env` 并收紧权限：
 
 ```bash
-./scripts/setup-codesign.sh
+mkdir -p ~/.config/stenel
+chmod 700 ~/.config/stenel
+$EDITOR ~/.config/stenel/credentials.env
+chmod 600 ~/.config/stenel/credentials.env
 ```
-
-`scripts/build-app.sh` and `scripts/install.sh` automatically detect the `Emacs Speech Local Signer` SHA-1 fingerprint (or `EMACS_SPEECH_CODESIGN_ID` if explicitly set) and sign without `--options runtime`.
-
-## Cloud Credentials & Offline Mode
-
-Create `~/.config/emacs-speech/credentials.env` (`chmod 600`):
 
 ```dotenv
-CTAIGW_BASE_URL=https://api.example.com/v1
+CTAIGW_BASE_URL=https://api.your-asr-gateway.example/v1
 CTAIGW_API_KEY=your-asr-api-key-placeholder
-CORRECTION_API_BASE=https://api.example.com/v1
+CORRECTION_API_BASE=https://api.your-llm-gateway.example/v1
 CORRECTION_API_KEY=your-llm-api-key-placeholder
 ```
 
-- If `~/.config/emacs-speech/credentials.env` is absent, the helper automatically checks `~/.config/emacs-meeting/credentials.env` (read-only fallback).
-- If no API key is configured, both `emacs-voice` and `emacs-meeting` gracefully degrade to pure offline local Paraformer INT8 transcription without blocking recording.
-- Credentials are never passed on the helper command line (`--log-file` is the only supported runtime flag).
+- 文件位置遵循 `$XDG_CONFIG_HOME`：默认 `~/.config/stenel/credentials.env`，可用 `STENEL_CREDENTIALS_PATH` 覆盖，或用 `M-x customize-variable RET stenel-credentials-file`。
+- 找不到主文件时，会**只读**回退到 `~/.config/emacs-speech/credentials.env`，再回退到 `~/.config/emacs-meeting/credentials.env`（旧版用户的迁移路径）。
+- **没有任何 API Key 时不会阻塞录音**：自动降级为纯本地离线 Paraformer INT8 转写（只做流式识别，不做云端精修/LLM 纠错）。
+- 凭据**绝不出现在 Helper 的命令行参数里**（Helper 唯一支持的运行时参数是 `--log-file`），也不进入 Emacs Lisp 堆。
 
-## Repository Hygiene (Pre-Push Hook)
+### 4.（推荐）持久本地签名，保住 TCC 授权
 
-Enable the privacy and clean-repository gate once per clone:
+ad-hoc 签名（`-`）每次重建都会换 CDHash，macOS 会重新要求你授权麦克风/系统录音。一次性创建本地自签证书即可稳定下来：
+
+```bash
+./scripts/setup-codesign.sh
+# 之后可显式导出（安装/构建脚本也会自动探测 "Stenel Local Signer"）
+export STENEL_CODESIGN_ID="$(security find-identity -v -p codesigning | awk '/Stenel Local Signer/ {print $2; exit}')"
+```
+
+签名不带 `--options runtime`（Hardened Runtime），因此本地 TCC 归属保持稳定。
+
+### 5. 源码构建（进阶）
+
+```bash
+./scripts/fetch-sherpa-onnx.sh      # 拉取 sherpa-onnx v2.0.3 arm64 静态库（已存在则跳过）
+./scripts/build-app.sh --install    # cargo release + swiftc + otool 校验 + 签名 + 原子安装
+./scripts/build-app.sh --release-tarball   # 额外产出 dist.noindex/stenel-helper-v<VER>-arm64-macos.tar.gz(.sha256)
+```
+
+在 Emacs 内等价操作：`M-x stenel-build-from-source`。
+
+构建门禁（`build-app.sh` 内置，失败即终止）：
+
+1. `otool -L` 必须**只有系统动态库**（`/System/Library/`、`/usr/lib/`），任何第三方 `.dylib` 都算失败；
+2. 二进制字符串表里出现个人绝对家目录路径即失败（上游预编译 `sherpa-onnx` 静态库中自带的 GitHub Actions CI 工作目录除外）。
+
+## 命令一览
+
+全部 14 个交互命令，均为普通 `M-x` 命令，无键位、无前缀。
+
+### 采集控制（5）
+
+| 命令 | 作用 |
+| --- | --- |
+| `stenel-mic` | 麦克风模式：物理麦克风 + AEC3 回声消除，实时转写进当前可写缓冲区 |
+| `stenel-audio` | 系统音频模式：全局 Tap 采集（排除 Helper 自身），零麦克风 API |
+| `stenel-app` | 选择模式：列出正在发声的 App，选一个定向采集 |
+| `stenel-stop` | 优雅停止（尾部音频排空与收尾转写）；排空中再调一次则强制停止 |
+| `stenel-toggle` | 当前缓冲区在“录制/停止”间切换；空闲时启动最近一次用过的模式 |
+
+### 就地三方合并（6）
+
+| 命令 | 作用 |
+| --- | --- |
+| `stenel-accept-hunk` | 采纳光标所在 hunk 的纠错建议 |
+| `stenel-reject-hunk` | 拒绝光标所在 hunk，保留当前文本 |
+| `stenel-accept-clean-hunks` | 一次性采纳所有无冲突的干净 hunk |
+| `stenel-reject-segment` | 拒绝整段（该转写片段的所有建议） |
+| `stenel-next-hunk` | 跳到下一个 hunk |
+| `stenel-prev-hunk` | 跳到上一个 hunk |
+
+### 安装与自检（3）
+
+| 命令 | 作用 |
+| --- | --- |
+| `stenel-install` | 安装/升级 Helper 与模型（下载 + SHA-256 校验 + 签名） |
+| `stenel-build-from-source` | 从本仓库源码构建并安装 Helper |
+| `stenel-doctor` | 体检：Helper 版本、签名、`otool -L` 依赖、`.noindex` 索引状态、模型 SHA-256、IPC socket 健康度 |
+
+## 可配置变量
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `stenel-asr-model` | `"qwen-audio-3.0-asr-flash"` | 云端 ASR 精修模型 ID |
+| `stenel-mic-correction-model` | `nil` | 麦克风模式第二段 LLM 纠错模型；`nil` = 只做云端 ASR 精修 |
+| `stenel-audio-correction-model` | `"deepseek-v4.1-flash-1017"` | 系统音频模式的 LLM 纠错模型 |
+| `stenel-default-mode` | `mic` | `stenel-toggle` 在从未跑过会话时启动的模式（`mic` / `audio`） |
+| `stenel-helper-app` | `nil` | 自定义 `StenelHelper.app` 路径；`nil` = 用默认隐藏目录里的那份 |
+| `stenel-models-dir` | `nil` | 模型根目录；`nil` = `${XDG_DATA_HOME:-~/.local/share}/stenel/models` |
+| `stenel-credentials-file` | `nil` | 凭据文件路径；`nil` = `~/.config/stenel/credentials.env`，缺失时按回退链查找 |
+
+Helper 侧的少量环境变量（一般无需设置）：`STENEL_MODELS_DIR`、`STENEL_CREDENTIALS_PATH`、`STENEL_IDLE_EXIT_SECS`（默认 `60`）、`STENEL_IPC_SOCKET_DIR`、`STENEL_GTCRN_MODEL_PATH`。
+
+## 架构：隐藏 Helper、隐私与生命周期
+
+```
+~/.config/emacs/var/stenel.noindex/
+├── StenelHelper.app                 # LSUIElement 隐藏 Helper（Spotlight 不索引）
+│   └── Contents/MacOS/stenel-helper # 单一可执行文件，无第三方 .dylib
+├── helper.log                       # Swift + Rust 合并日志（0600）
+└── VERSION
+<DARWIN_USER_TEMP_DIR>/st-v1/
+├── s.sock                           # 短路径 UDS（Unix domain socket）
+└── helper.lock                      # 单实例 flock
+```
+
+- **一个 Helper，两种采集**：`stenel-mic` 走物理麦克风 HAL + 私有 Tap 聚合设备做回声参考；`stenel-audio`/`stenel-app` 走 **Tap-Only** 路径，代码里**没有任何 AVFoundation/麦克风调用**，物理上没有偷录麦克风的可能。
+- **0 ms 停止**：`stenel-stop` 只发一条 IPC 命令，Helper 立刻同步销毁所有 Core Audio IOProc、移除属性监听、拆掉 Tap/聚合设备并释放 App Nap 断言，硬件路径不留残余。
+- **60 s 空闲自退**：无会话时 Helper 自行有序退出（`STENEL_IDLE_EXIT_SECS` 可调），退出后 0 后台进程 / 0 MB RSS。
+- **UDS EOF 断连清理**：Emacs 崩溃或被 `kill -9` 时 socket 直接 EOF，Helper 检测到即完成同样的有序收尾，不会有孤儿进程或残留聚合设备。
+- **私有优先**：识别与纠错只发往你配置的网关；没有 Key 就完全本地跑 Paraformer INT8，模型文件带 SHA-256 校验后才落地。
+- **权限归属清晰**：TCC 弹窗归属 `Stenel Helper`（不是 Emacs），升级/重签不会把授权记到别的 App 上。
+
+## 故障排查
+
+1. **先跑体检**
+
+   ```
+   M-x stenel-doctor
+   ```
+
+   会输出 Helper 版本、代码签名与 `otool -L` 依赖、`.noindex` 索引状态、模型 SHA-256 校验结果、IPC socket 是否健康。
+
+2. **看日志**
+
+   ```bash
+   tail -n 200 ~/.config/emacs/var/stenel.noindex/helper.log
+   ```
+
+   日志前缀：`[StenelHelper]`。Swift 与 Rust 的 stderr 都被 `dup2` 重定向到这里。
+
+3. **权限**
+
+   - 麦克风模式：**系统设置 → 隐私与安全性 → 麦克风** 里允许 **`Stenel Helper`**。
+   - 系统音频模式：**系统设置 → 隐私与安全性 → 录屏与系统录音 → 仅系统录音** 里允许 **`Stenel Helper`**。
+   - 授权后若仍报“外放参考流持续全零”，先确认输出设备真的在发声（静音/音量 0/蓝牙未连上都会触发该提示）。
+
+4. **权限反复被要求 / 每次重装都要重新授权**
+
+   说明当前是 ad-hoc 签名。执行一次 `./scripts/setup-codesign.sh`，再用 `M-x stenel-build-from-source` 或 `./scripts/install.sh` 重装即可稳定。
+
+5. **Helper 起不来 / 端口被占**
+
+   ```bash
+   ls -l "${DARWIN_USER_TEMP_DIR}/st-v1/"
+   pgrep -fl stenel-helper
+   ```
+
+   正常情况下同一时刻只有一个 Helper（`st-v1/helper.lock` 单实例 flock）；已有实例在运行时，新进程会以状态码 0 静默退出，这是设计行为。
+
+6. **想彻底重来**
+
+   ```bash
+   rm -rf ~/.config/emacs/var/stenel.noindex
+   ./scripts/install.sh --models-only   # 模型保留在 XDG 数据目录，不用重下
+   ./scripts/install.sh
+   ```
+
+## 参与贡献
+
+克隆后启用隐私与清洁仓库门禁（一次即可）：
 
 ```bash
 ln -sf ../../scripts/pre-push .git/hooks/pre-push
 ```
 
-The hook rejects commits containing personal absolute home paths, real e-mail addresses, hardcoded secrets, `.app` / `.a` / `.dylib` / `.onnx` / `credentials.env` files, or single files over 512 KB.
+`pre-push` 会拒绝以下推送：
 
-## Troubleshooting
+1. 个人绝对家目录路径（`/Users/<name>`、`/home/<name>`）；
+2. 真实邮箱地址（常见占位形式豁免）；
+3. 硬编码的 API Key / secret / token（占位符与测试常量豁免）；
+4. 被跟踪的二进制与产物：`.app/`、`.a`、`.dylib`、`.onnx`、`.elc`、`.eln`、`credentials.env`；
+5. 单个文件超过 512 KB。
 
-- Run `M-x emacs-speech-doctor` inside Emacs to inspect helper version, code signature, `otool -L` dependencies, `.noindex` Spotlight status, model SHA-256 digests, and IPC socket health.
-- Check helper logs at `~/.config/emacs/var/emacs-speech.noindex/helper.log`.
-- macOS privacy permissions live under **System Settings -> Privacy & Security -> Microphone** (`emacs-meeting` only) and **Screen & System Audio Recording -> System Audio Recording Only** (`Emacs Speech Helper`).
+提交前建议本地先过一遍：
+
+```bash
+bash -n scripts/*.sh scripts/pre-push
+python3 -m py_compile bundle/make-icon.py
+cargo test
+```

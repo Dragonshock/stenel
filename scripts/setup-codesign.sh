@@ -2,13 +2,13 @@
 set -euo pipefail
 
 # Idempotently create and import a local self-signed macOS code-signing certificate
-# into the user's Login Keychain so EmacsSpeechHelper.app keeps a stable TCC Designated
+# into the user's Login Keychain so StenelHelper.app keeps a stable TCC Designated
 # Requirement across rebuilds and upgrades.
 #
 # Usage:
-#   setup-codesign.sh [--name "Emacs Speech Local Signer"]
+#   setup-codesign.sh [--name "Stenel Local Signer"]
 
-CERT_NAME="Emacs Speech Local Signer"
+CERT_NAME="Stenel Local Signer"
 KEYCHAIN_PATH="${HOME}/Library/Keychains/login.keychain-db"
 
 usage() {
@@ -64,7 +64,7 @@ fi
 # Prevent duplicate certificate creation if the cert already exists in Keychain (e.g. untrusted).
 if security find-certificate -c "${CERT_NAME}" -a "${KEYCHAIN_PATH}" >/dev/null 2>&1; then
     echo "Certificate '${CERT_NAME}' already exists in ${KEYCHAIN_PATH}, but is not yet trusted for code signing." >&2
-    TMP_EXISTING="$(mktemp -d "${TMPDIR:-/tmp}/es-codesign-XXXXXX.noindex")"
+    TMP_EXISTING="$(mktemp -d "${TMPDIR:-/tmp}/st-codesign-XXXXXX.noindex")"
     trap 'rm -rf "${TMP_EXISTING}"' EXIT
     if security find-certificate -c "${CERT_NAME}" -p "${KEYCHAIN_PATH}" > "${TMP_EXISTING}/existing.pem" 2>/dev/null; then
         echo "==> Attempting to mark existing certificate trusted for codeSign..."
@@ -98,7 +98,7 @@ if [[ "${OPENSSL_VER}" == OpenSSL\ 3.* ]]; then
     P12_EXTRA_ARGS+=(-legacy)
 fi
 
-TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/es-codesign-XXXXXX.noindex")"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/st-codesign-XXXXXX.noindex")"
 trap 'rm -rf "${TMP_DIR}"' EXIT
 chmod 700 "${TMP_DIR}"
 
@@ -163,7 +163,7 @@ if [[ "${FINAL_SHA1}" =~ ^[0-9A-Fa-f]{40}$ ]]; then
     echo "  Name:   ${CERT_NAME}"
     echo "  SHA-1:  ${FINAL_SHA1}"
     echo "  Note:   scripts/build-app.sh and scripts/install.sh auto-detect this certificate."
-    echo "          You may also export EMACS_SPEECH_CODESIGN_ID=\"${FINAL_SHA1}\"."
+    echo "          You may also export STENEL_CODESIGN_ID=\"${FINAL_SHA1}\"."
 else
     echo "Certificate imported, pending trust activation. Verify with:"
     echo "  security find-identity -v -p codesigning"

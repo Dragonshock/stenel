@@ -1,8 +1,8 @@
-//! Meeting mode (`v1` zero-regression pipeline):
+//! Mic mode (`v1` zero-regression pipeline):
 //! `audio` (48 kHz WebRTC AEC3 + dual SPSC + 2-stage PLL + 3:1 Kaiser FIR)
 //! -> `vad` (shared Silero VAD + residual echo gate + 20 s valley split)
 //! -> `local_asr` (shared Paraformer INT8 with 2,048-sample lag) + `asr` (Branch A/B cloud refine)
-//! -> `corrector` (meeting-domain single-utterance LLM corrector + Cantonese guardrails).
+//! -> `corrector` (mic-domain single-utterance LLM corrector + Cantonese guardrails).
 
 pub mod asr;
 pub mod audio;
@@ -65,9 +65,9 @@ const BG_CORRECTOR_REORDER_WINDOW: Duration = Duration::from_secs(3);
 /// Maximum concurrent Branch-B empty-local-draft cloud fallback tasks (16 utterances).
 const MAX_IN_FLIGHT_BRANCH_B_CLOUD: usize = 16;
 
-/// Internal asynchronous notices emitted by Meeting background tasks back to the orchestrator.
+/// Internal asynchronous notices emitted by Mic background tasks back to the orchestrator.
 #[derive(Debug, Clone)]
-pub enum MeetingInternalNotice {
+pub enum MicInternalNotice {
     AsrFatal {
         session_id: String,
     },
@@ -142,7 +142,7 @@ fn log_segment_perf(
     changed: bool,
 ) {
     eprintln!(
-        "emacs-speech-meeting: perf session={session_id} seg_id={segment_id} local_ms={local_ms} cloud_ms={cloud_ms} corr_ms={corr_ms} changed={changed}"
+        "stenel-mic: perf session={session_id} seg_id={segment_id} local_ms={local_ms} cloud_ms={cloud_ms} corr_ms={corr_ms} changed={changed}"
     );
 }
 
@@ -537,7 +537,7 @@ impl HybridCoordinator {
                     match joined {
                         Ok(res) => self.handle_cloud_task_result(res).await,
                         Err(err) => {
-                            eprintln!("emacs-speech-meeting: foreground branch-B cloud task join error: {err}");
+                            eprintln!("stenel-mic: foreground branch-B cloud task join error: {err}");
                         }
                     }
                 }
@@ -773,7 +773,7 @@ impl HybridCoordinator {
                     }
                     CloudRefineResult::Fallback { reason } => {
                         eprintln!(
-                            "emacs-speech-meeting: branch-B cloud fallback failed for {segment_id}: {reason}"
+                            "stenel-mic: branch-B cloud fallback failed for {segment_id}: {reason}"
                         );
                         self.emit_queue.insert(
                             seg_seq,
@@ -834,7 +834,7 @@ impl HybridCoordinator {
                     }
                     CloudRefineResult::Fallback { reason } => {
                         eprintln!(
-                            "emacs-speech-meeting: background cloud refinement fallback for {segment_id}: {reason}"
+                            "stenel-mic: background cloud refinement fallback for {segment_id}: {reason}"
                         );
                         (local_draft.clone(), false)
                     }
@@ -1123,7 +1123,7 @@ impl HybridCoordinator {
 }
 
 // ============================================================================
-// Public Meeting Session Handle (Driven by Unified Single-Loop CoreEngine)
+// Public Mic Session Handle (Driven by Unified Single-Loop CoreEngine)
 // ============================================================================
 
 enum SessionAsrRuntime {
@@ -1138,8 +1138,8 @@ enum SessionAsrRuntime {
     },
 }
 
-/// Parameters required to start a Meeting session from `CoreEngine`.
-pub struct MeetingStartParams {
+/// Parameters required to start a Mic session from `CoreEngine`.
+pub struct MicStartParams {
     pub session_id: String,
     pub client_id: u64,
     pub asr_model: String,
@@ -1154,13 +1154,13 @@ pub struct MeetingStartParams {
     pub ingress: Arc<AudioIngress>,
     pub consumers: AudioConsumers,
     pub outbound_tx: mpsc::Sender<ServerEvent>,
-    pub internal_tx: mpsc::UnboundedSender<MeetingInternalNotice>,
+    pub internal_tx: mpsc::UnboundedSender<MicInternalNotice>,
     pub tcc_mic: TccMicState,
     pub tcc_tap: TccTapState,
 }
 
-/// Active running meeting session owned by `CoreEngine`.
-pub struct MeetingRunningSession {
+/// Active running mic session owned by `CoreEngine`.
+pub struct MicRunningSession {
     pub session_id: String,
     pub client_id: u64,
     pub is_hybrid_mode: bool,
@@ -1182,9 +1182,9 @@ pub struct MeetingRunningSession {
     corr_forwarder_task: Option<JoinHandle<()>>,
 }
 
-/// Draining meeting session whose two-stage drain task is polled directly inside `CoreEngine`'s
+/// Draining mic session whose two-stage drain task is polled directly inside `CoreEngine`'s
 /// single `tokio::select!` loop (so zero `IpcInbound` frames are ever swallowed, ADV-01).
-pub struct MeetingDrainingSession {
+pub struct MicDrainingSession {
     pub session_id: String,
     pub client_id: u64,
     pub is_hybrid_mode: bool,
@@ -1193,21 +1193,21 @@ pub struct MeetingDrainingSession {
     pub session_cancel: CancellationToken,
     pub context_ring: Arc<Mutex<ContextRingBuffer>>,
     pub emit_stopped_on_done: bool,
-    pub drain_handle: JoinHandle<MeetingDrainOutcome>,
+    pub drain_handle: JoinHandle<MicDrainOutcome>,
 }
 
-/// Returned when a Meeting session finishes draining or aborting, reclaiming `AudioConsumers`.
-pub struct MeetingDrainOutcome {
+/// Returned when a Mic session finishes draining or aborting, reclaiming `AudioConsumers`.
+pub struct MicDrainOutcome {
     pub consumers: AudioConsumers,
     pub session_id: String,
 }
 
-/// Returned if `start_meeting_session` fails before launching, always returning `AudioConsumers`.
-pub struct MeetingStartFailure {
+/// Returned if `start_mic_session` fails before launching, always returning `AudioConsumers`.
+pub struct MicStartFailure {
     pub consumers: AudioConsumers,
 }
 
-impl MeetingRunningSession {
+impl MicRunningSession {
     pub fn apply_context_snapshot(&self, entries: Vec<ContextEntry>) {
         if let SessionAsrRuntime::CloudOnly { ref asr_ctx_tx, .. } = self.asr_runtime {
             let _ = asr_ctx_tx.try_send(build_asr_context_update(&entries));
@@ -1222,7 +1222,7 @@ impl MeetingRunningSession {
         stage1_timeout: Duration,
         stage2_timeout: Duration,
         emit_stopped_on_done: bool,
-    ) -> MeetingDrainingSession {
+    ) -> MicDrainingSession {
         let session_id = self.session_id.clone();
         let client_id = self.client_id;
         let is_hybrid_mode = self.is_hybrid_mode;
@@ -1232,7 +1232,7 @@ impl MeetingRunningSession {
         let context_ring = Arc::clone(&self.context_ring);
         let drain_handle = tokio::spawn(run_graceful_drain(self, stage1_timeout, stage2_timeout));
 
-        MeetingDrainingSession {
+        MicDrainingSession {
             session_id,
             client_id,
             is_hybrid_mode,
@@ -1245,12 +1245,12 @@ impl MeetingRunningSession {
         }
     }
 
-    pub async fn abort_immediately(self) -> MeetingDrainOutcome {
+    pub async fn abort_immediately(self) -> MicDrainOutcome {
         run_immediate_abort(self).await
     }
 }
 
-impl MeetingDrainingSession {
+impl MicDrainingSession {
     pub fn apply_context_snapshot(&self, entries: Vec<ContextEntry>) {
         let converted = convert_context_entries(&entries, self.is_hybrid_mode);
         let mut ctx = self.context_ring.lock().unwrap_or_else(|e| e.into_inner());
@@ -1258,12 +1258,12 @@ impl MeetingDrainingSession {
     }
 }
 
-/// Start a Meeting (`v1`) session. Always emits initial `Status(Recording)` (or `Error` + `Status(Stopped)`
+/// Start a Mic (`v1`) session. Always emits initial `Status(Recording)` (or `Error` + `Status(Stopped)`
 /// on failure) and never drops `AudioConsumers`.
-pub async fn start_meeting_session(
-    params: MeetingStartParams,
-) -> Result<MeetingRunningSession, MeetingStartFailure> {
-    let MeetingStartParams {
+pub async fn start_mic_session(
+    params: MicStartParams,
+) -> Result<MicRunningSession, MicStartFailure> {
+    let MicStartParams {
         session_id,
         client_id,
         asr_model,
@@ -1316,7 +1316,7 @@ pub async fn start_meeting_session(
             })
             .await;
         let _ = outbound_tx
-            .send(ServerEvent::meeting_status(
+            .send(ServerEvent::mic_status(
                 session_id,
                 SessionState::Stopped,
                 false,
@@ -1326,7 +1326,7 @@ pub async fn start_meeting_session(
                 true,
             ))
             .await;
-        return Err(MeetingStartFailure { consumers });
+        return Err(MicStartFailure { consumers });
     }
 
     let corr_model_clean = corrector_model
@@ -1398,7 +1398,7 @@ pub async fn start_meeting_session(
                     })
                     .await;
                 let _ = outbound_tx
-                    .send(ServerEvent::meeting_status(
+                    .send(ServerEvent::mic_status(
                         session_id,
                         SessionState::Stopped,
                         false,
@@ -1408,7 +1408,7 @@ pub async fn start_meeting_session(
                         offline_local_only,
                     ))
                     .await;
-                return Err(MeetingStartFailure { consumers });
+                return Err(MicStartFailure { consumers });
             }
         }
     }
@@ -1473,7 +1473,7 @@ pub async fn start_meeting_session(
                                         .await;
                                 }
                                 CorrectorEvent::StateChanged(health) => {
-                                    let _ = int_tx.send(MeetingInternalNotice::CorrectorHealth {
+                                    let _ = int_tx.send(MicInternalNotice::CorrectorHealth {
                                         session_id: sid.clone(),
                                         health,
                                     });
@@ -1503,7 +1503,7 @@ pub async fn start_meeting_session(
                     )
                 }
                 Err(err) => {
-                    eprintln!("emacs-speech-meeting: corrector init failed (degraded): {err}");
+                    eprintln!("stenel-mic: corrector init failed (degraded): {err}");
                     corrector_paused.store(true, Ordering::Release);
                     corrector_init_warn =
                         Some(format!("初始化纠错客户端失败，本会话仅执行转写: {err}"));
@@ -1542,7 +1542,7 @@ pub async fn start_meeting_session(
                 .await;
             // Re-create dummy consumers is impossible here since spawn failed taking ownership,
             // wait: DspThreadHandle::spawn only returns Err if thread::Builder::spawn failed before moving.
-            panic!("failed to spawn meeting DSP OS thread: {err}");
+            panic!("failed to spawn mic DSP OS thread: {err}");
         }
     };
 
@@ -1578,7 +1578,7 @@ pub async fn start_meeting_session(
                     message: format!("启动 VAD 线程失败: {err}"),
                 })
                 .await;
-            return Err(MeetingStartFailure {
+            return Err(MicStartFailure {
                 consumers: reclaimed,
             });
         }
@@ -1589,7 +1589,7 @@ pub async fn start_meeting_session(
         let start_res = local_asr
             .as_ref()
             .expect("use_hybrid implies local_asr is Some")
-            .start_session_with_params(LocalAsrSessionParams::meeting(paraformer_dir));
+            .start_session_with_params(LocalAsrSessionParams::mic(paraformer_dir));
         match start_res {
             Ok(sess) => {
                 local_session_opt = Some(sess);
@@ -1636,7 +1636,7 @@ pub async fn start_meeting_session(
                                     message: format!("初始化 ASR 客户端失败: {asr_err}"),
                                 })
                                 .await;
-                            return Err(MeetingStartFailure {
+                            return Err(MicStartFailure {
                                 consumers: reclaimed,
                             });
                         }
@@ -1669,7 +1669,7 @@ pub async fn start_meeting_session(
                         })
                         .await;
                     let _ = outbound_tx
-                        .send(ServerEvent::meeting_status(
+                        .send(ServerEvent::mic_status(
                             session_id,
                             SessionState::Stopped,
                             false,
@@ -1679,7 +1679,7 @@ pub async fn start_meeting_session(
                             true,
                         ))
                         .await;
-                    return Err(MeetingStartFailure {
+                    return Err(MicStartFailure {
                         consumers: reclaimed,
                     });
                 }
@@ -1922,7 +1922,7 @@ pub async fn start_meeting_session(
                             })
                             .await;
                         if fatal {
-                            let _ = asr_fwd_int_tx.send(MeetingInternalNotice::AsrFatal {
+                            let _ = asr_fwd_int_tx.send(MicInternalNotice::AsrFatal {
                                 session_id: asr_fwd_sid.clone(),
                             });
                         }
@@ -1943,7 +1943,7 @@ pub async fn start_meeting_session(
 
     // Publish Status(Recording) before enabling ingress.
     let _ = outbound_tx
-        .send(ServerEvent::meeting_status(
+        .send(ServerEvent::mic_status(
             session_id.clone(),
             SessionState::Recording,
             true,
@@ -1997,7 +1997,7 @@ pub async fn start_meeting_session(
 
     ingress.set_capturing(true);
 
-    Ok(MeetingRunningSession {
+    Ok(MicRunningSession {
         session_id,
         client_id,
         is_hybrid_mode: use_hybrid,
@@ -2020,7 +2020,7 @@ pub async fn start_meeting_session(
     })
 }
 
-async fn run_immediate_abort(active: MeetingRunningSession) -> MeetingDrainOutcome {
+async fn run_immediate_abort(active: MicRunningSession) -> MicDrainOutcome {
     if let SessionAsrRuntime::Hybrid {
         ref local_cancel, ..
     } = active.asr_runtime
@@ -2046,14 +2046,14 @@ async fn run_immediate_abort(active: MeetingRunningSession) -> MeetingDrainOutco
         let _ = vad_handle.join();
         let end_snap = ingress.metrics().snapshot();
         eprintln!(
-            "emacs-speech-meeting: session={sid_log} dsp_metrics(stop=immediate_abort) {} fault_delta={}",
+            "stenel-mic: session={sid_log} dsp_metrics(stop=immediate_abort) {} fault_delta={}",
             end_snap.format_summary(),
             end_snap.has_fault_delta(&dsp_start_snap)
         );
         c
     })
     .await
-    .expect("meeting audio/vad immediate abort task panicked");
+    .expect("mic audio/vad immediate abort task panicked");
 
     match active.asr_runtime {
         SessionAsrRuntime::Hybrid {
@@ -2081,17 +2081,17 @@ async fn run_immediate_abort(active: MeetingRunningSession) -> MeetingDrainOutco
         let _ = wt.await;
     }
 
-    MeetingDrainOutcome {
+    MicDrainOutcome {
         consumers,
         session_id: active.session_id,
     }
 }
 
 async fn run_graceful_drain(
-    active: MeetingRunningSession,
+    active: MicRunningSession,
     stage1_timeout: Duration,
     stage2_timeout: Duration,
-) -> MeetingDrainOutcome {
+) -> MicDrainOutcome {
     let session_id = active.session_id;
     let session_cancel = active.session_cancel;
     let stage1_cancel = active.stage1_cancel;
@@ -2113,7 +2113,7 @@ async fn run_graceful_drain(
         let vad_res = vad_handle.join();
         let end_snap = ingress.metrics().snapshot();
         eprintln!(
-            "emacs-speech-meeting: session={sid_log} dsp_metrics(stop=graceful_drain) {} fault_delta={}",
+            "stenel-mic: session={sid_log} dsp_metrics(stop=graceful_drain) {} fault_delta={}",
             end_snap.format_summary(),
             end_snap.has_fault_delta(&dsp_start_snap)
         );
@@ -2122,7 +2122,7 @@ async fn run_graceful_drain(
 
     let mut aborted_early = false;
     let (consumers, vad_res) = tokio::select! {
-        res = &mut blocking_join => res.expect("meeting audio/vad graceful drain panicked"),
+        res = &mut blocking_join => res.expect("mic audio/vad graceful drain panicked"),
         _ = session_cancel.cancelled() => {
             aborted_early = true;
             if let SessionAsrRuntime::Hybrid { ref local_cancel, .. } = asr_runtime {
@@ -2131,12 +2131,12 @@ async fn run_graceful_drain(
             if let Some(t) = vad_bridge_task.take() {
                 let _ = t.await;
             }
-            blocking_join.await.expect("meeting audio/vad graceful drain panicked")
+            blocking_join.await.expect("mic audio/vad graceful drain panicked")
         }
     };
 
     if let Err(err) = vad_res {
-        eprintln!("emacs-speech-meeting: vad error during drain: {err}");
+        eprintln!("stenel-mic: vad error during drain: {err}");
     }
 
     if aborted_early {
@@ -2171,7 +2171,7 @@ async fn run_graceful_drain(
         for wt in warmup_tasks {
             let _ = wt.await;
         }
-        return MeetingDrainOutcome {
+        return MicDrainOutcome {
             consumers,
             session_id,
         };
@@ -2271,7 +2271,7 @@ async fn run_graceful_drain(
         let _ = wt.await;
     }
 
-    MeetingDrainOutcome {
+    MicDrainOutcome {
         consumers,
         session_id,
     }

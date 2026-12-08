@@ -1,4 +1,4 @@
-//! Voice mode (`v2` zero-regression pipeline — 024 Solution C):
+//! Audio mode (`v2` zero-regression pipeline — 024 Solution C):
 //! `audio` (Tap-Only single master clock + 200 ms pause watchdog + phase-safe mix + -1 dBFS limiter)
 //! -> `vad` (shared Silero VAD + GTCRN sidechain + 640 ms hangover + 8-12 s split + 4 s silence reset)
 //! -> `local_asr` (shared Paraformer INT8 with 4,096-sample lag) + `asr` (Branch A/B cloud refine, BGM gate)
@@ -375,14 +375,14 @@ fn log_line(log_path: Option<&Path>, msg: &str) {
     if let Some(path) = log_path
         && let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path)
     {
-        let _ = writeln!(file, "[emacs-speech-voice] {msg}");
+        let _ = writeln!(file, "[stenel-audio] {msg}");
         return;
     }
-    eprintln!("[emacs-speech-voice] {msg}");
+    eprintln!("[stenel-audio] {msg}");
 }
 
 // ============================================================================
-// Voice Active Session State & Pipeline Events
+// Audio Active Session State & Pipeline Events
 // ============================================================================
 
 #[derive(Debug, Default, Clone)]
@@ -489,8 +489,8 @@ enum SessionPipeline {
     },
 }
 
-/// Parameters required to start a Voice session from `CoreEngine`.
-pub struct VoiceStartParams {
+/// Parameters required to start an Audio session from `CoreEngine`.
+pub struct AudioStartParams {
     pub session_id: String,
     pub client_id: u64,
     pub target: CaptureTarget,
@@ -510,13 +510,13 @@ pub struct VoiceStartParams {
     pub log_path: Option<PathBuf>,
 }
 
-/// Returned if `start_voice_session` fails before launching, always returning `AudioConsumers`.
-pub struct VoiceStartFailure {
+/// Returned if `start_audio_session` fails before launching, always returning `AudioConsumers`.
+pub struct AudioStartFailure {
     pub consumers: AudioConsumers,
 }
 
-/// Internal runtime event surfaced by [`VoiceActiveSession::next_pipeline_event`].
-pub(crate) enum VoicePipelineEvent {
+/// Internal runtime event surfaced by [`AudioActiveSession::next_pipeline_event`].
+pub(crate) enum AudioPipelineEvent {
     Vad(Option<VadEvent>),
     LocalAsr(Option<LocalAsrEvent>),
     BgCloud(Option<BgCloudOutcome>),
@@ -525,8 +525,8 @@ pub(crate) enum VoicePipelineEvent {
     Corrector(Option<CorrectorEvent>),
 }
 
-/// Active running Voice (`v2`) session owned by `CoreEngine`.
-pub struct VoiceActiveSession {
+/// Active running Audio (`v2`) session owned by `CoreEngine`.
+pub struct AudioActiveSession {
     pub session_id: String,
     pub client_id: u64,
     pub target_desc: String,
@@ -556,9 +556,9 @@ pub struct VoiceActiveSession {
     log_path: Option<PathBuf>,
 }
 
-impl VoiceActiveSession {
+impl AudioActiveSession {
     pub fn status_event(&self, state: SessionState) -> ServerEvent {
-        ServerEvent::voice_status(
+        ServerEvent::audio_status(
             self.session_id.clone(),
             state,
             self.tap_state,
@@ -600,7 +600,7 @@ impl VoiceActiveSession {
     }
 
     /// Poll the next internal pipeline event while recording.
-    pub(crate) async fn next_pipeline_event(&mut self) -> VoicePipelineEvent {
+    pub(crate) async fn next_pipeline_event(&mut self) -> AudioPipelineEvent {
         let vad_open = self.vad_open;
         let has_corr = self.corrector_event_rx.is_some();
         match &mut self.pipeline {
@@ -620,11 +620,11 @@ impl VoiceActiveSession {
                 let corr_rx = &mut self.corrector_event_rx;
                 tokio::select! {
                     biased;
-                    ev = vad_rx.recv(), if vad_open => VoicePipelineEvent::Vad(ev),
-                    ev = local_event_rx.recv(), if local_open => VoicePipelineEvent::LocalAsr(ev),
-                    ev = bg_outcome_rx.recv(), if bg_open => VoicePipelineEvent::BgCloud(ev),
-                    ev = branch_b_rx.recv(), if bb_open => VoicePipelineEvent::BranchB(ev),
-                    ev = async { corr_rx.as_mut().unwrap().recv().await }, if has_corr => VoicePipelineEvent::Corrector(ev),
+                    ev = vad_rx.recv(), if vad_open => AudioPipelineEvent::Vad(ev),
+                    ev = local_event_rx.recv(), if local_open => AudioPipelineEvent::LocalAsr(ev),
+                    ev = bg_outcome_rx.recv(), if bg_open => AudioPipelineEvent::BgCloud(ev),
+                    ev = branch_b_rx.recv(), if bb_open => AudioPipelineEvent::BranchB(ev),
+                    ev = async { corr_rx.as_mut().unwrap().recv().await }, if has_corr => AudioPipelineEvent::Corrector(ev),
                 }
             }
             SessionPipeline::CloudOnly {
@@ -637,30 +637,30 @@ impl VoiceActiveSession {
                 let corr_rx = &mut self.corrector_event_rx;
                 tokio::select! {
                     biased;
-                    ev = vad_rx.recv(), if vad_open => VoicePipelineEvent::Vad(ev),
-                    ev = asr_event_rx.recv(), if asr_open => VoicePipelineEvent::CloudOnlyAsr(ev),
-                    ev = async { corr_rx.as_mut().unwrap().recv().await }, if has_corr => VoicePipelineEvent::Corrector(ev),
+                    ev = vad_rx.recv(), if vad_open => AudioPipelineEvent::Vad(ev),
+                    ev = asr_event_rx.recv(), if asr_open => AudioPipelineEvent::CloudOnlyAsr(ev),
+                    ev = async { corr_rx.as_mut().unwrap().recv().await }, if has_corr => AudioPipelineEvent::Corrector(ev),
                 }
             }
         }
     }
 
-    /// Process a polled [`VoicePipelineEvent`]. Returns `true` if a fatal cloud error requires stopping.
-    pub(crate) async fn dispatch_pipeline_event(&mut self, ev: VoicePipelineEvent) -> bool {
+    /// Process a polled [`AudioPipelineEvent`]. Returns `true` if a fatal cloud error requires stopping.
+    pub(crate) async fn dispatch_pipeline_event(&mut self, ev: AudioPipelineEvent) -> bool {
         match ev {
-            VoicePipelineEvent::Vad(Some(v)) => {
+            AudioPipelineEvent::Vad(Some(v)) => {
                 self.handle_vad_event(v).await;
                 false
             }
-            VoicePipelineEvent::Vad(None) => {
+            AudioPipelineEvent::Vad(None) => {
                 self.vad_open = false;
                 false
             }
-            VoicePipelineEvent::LocalAsr(Some(l)) => {
+            AudioPipelineEvent::LocalAsr(Some(l)) => {
                 self.handle_local_asr_event(l).await;
                 false
             }
-            VoicePipelineEvent::LocalAsr(None) => {
+            AudioPipelineEvent::LocalAsr(None) => {
                 if let SessionPipeline::Hybrid {
                     local_event_open, ..
                 } = &mut self.pipeline
@@ -669,11 +669,11 @@ impl VoiceActiveSession {
                 }
                 false
             }
-            VoicePipelineEvent::BgCloud(Some(bg)) => {
+            AudioPipelineEvent::BgCloud(Some(bg)) => {
                 self.handle_bg_cloud_outcome(bg).await;
                 false
             }
-            VoicePipelineEvent::BgCloud(None) => {
+            AudioPipelineEvent::BgCloud(None) => {
                 if let SessionPipeline::Hybrid {
                     bg_outcome_open, ..
                 } = &mut self.pipeline
@@ -682,28 +682,28 @@ impl VoiceActiveSession {
                 }
                 false
             }
-            VoicePipelineEvent::BranchB(Some(bb)) => {
+            AudioPipelineEvent::BranchB(Some(bb)) => {
                 self.handle_branch_b_outcome(bb).await;
                 false
             }
-            VoicePipelineEvent::BranchB(None) => {
+            AudioPipelineEvent::BranchB(None) => {
                 if let SessionPipeline::Hybrid { branch_b_open, .. } = &mut self.pipeline {
                     *branch_b_open = false;
                 }
                 false
             }
-            VoicePipelineEvent::CloudOnlyAsr(Some(a)) => self.handle_cloud_only_asr_event(a).await,
-            VoicePipelineEvent::CloudOnlyAsr(None) => {
+            AudioPipelineEvent::CloudOnlyAsr(Some(a)) => self.handle_cloud_only_asr_event(a).await,
+            AudioPipelineEvent::CloudOnlyAsr(None) => {
                 if let SessionPipeline::CloudOnly { asr_event_open, .. } = &mut self.pipeline {
                     *asr_event_open = false;
                 }
                 false
             }
-            VoicePipelineEvent::Corrector(Some(c)) => {
+            AudioPipelineEvent::Corrector(Some(c)) => {
                 self.handle_corrector_event(c).await;
                 false
             }
-            VoicePipelineEvent::Corrector(None) => {
+            AudioPipelineEvent::Corrector(None) => {
                 self.corrector_event_rx = None;
                 false
             }
@@ -1560,13 +1560,13 @@ impl VoiceActiveSession {
         stage2_timeout: Duration,
         inbound_rx: &mut mpsc::Receiver<crate::ipc::IpcInbound>,
         mut on_inbound: F,
-    ) -> VoiceDrainResult
+    ) -> AudioDrainResult
     where
         F: FnMut(crate::ipc::IpcInbound) -> Fut,
-        Fut: std::future::Future<Output = VoiceDrainInboundDecision>,
+        Fut: std::future::Future<Output = AudioDrainInboundDecision>,
     {
         let mut drain_mode = initial_drain;
-        let mut outcome = VoiceDrainOutcome::Completed;
+        let mut outcome = AudioDrainOutcome::Completed;
         self.draining = true;
         let session_id = self.session_id.clone();
 
@@ -1735,13 +1735,13 @@ impl VoiceActiveSession {
                         Stage1Tick::Corr(Some(ev)) => self.handle_corrector_event(ev).await,
                         Stage1Tick::Corr(None) => self.corrector_event_rx = None,
                         Stage1Tick::Inbound(Some(msg)) => match on_inbound(msg).await {
-                            VoiceDrainInboundDecision::Continue => {}
-                            VoiceDrainInboundDecision::ForceStop => {
+                            AudioDrainInboundDecision::Continue => {}
+                            AudioDrainInboundDecision::ForceStop => {
                                 drain_mode = false;
                                 force_stop_cancel.cancel();
                                 break;
                             }
-                            VoiceDrainInboundDecision::AbortWith(o) => {
+                            AudioDrainInboundDecision::AbortWith(o) => {
                                 drain_mode = false;
                                 outcome = o;
                                 force_stop_cancel.cancel();
@@ -1750,7 +1750,7 @@ impl VoiceActiveSession {
                         },
                         Stage1Tick::Inbound(None) => {
                             drain_mode = false;
-                            outcome = VoiceDrainOutcome::ClientEof;
+                            outcome = AudioDrainOutcome::ClientEof;
                             force_stop_cancel.cancel();
                             break;
                         }
@@ -1882,12 +1882,12 @@ impl VoiceActiveSession {
                         }
                         CloudTick::Ev(None) | CloudTick::Timeout => break,
                         CloudTick::Inbound(Some(msg)) => match on_inbound(msg).await {
-                            VoiceDrainInboundDecision::Continue => {}
-                            VoiceDrainInboundDecision::ForceStop => {
+                            AudioDrainInboundDecision::Continue => {}
+                            AudioDrainInboundDecision::ForceStop => {
                                 drain_mode = false;
                                 break;
                             }
-                            VoiceDrainInboundDecision::AbortWith(o) => {
+                            AudioDrainInboundDecision::AbortWith(o) => {
                                 drain_mode = false;
                                 outcome = o;
                                 break;
@@ -1895,7 +1895,7 @@ impl VoiceActiveSession {
                         },
                         CloudTick::Inbound(None) => {
                             drain_mode = false;
-                            outcome = VoiceDrainOutcome::ClientEof;
+                            outcome = AudioDrainOutcome::ClientEof;
                             break;
                         }
                     }
@@ -1951,19 +1951,19 @@ impl VoiceActiveSession {
                     break;
                 }
                 Stage2Tick::Inbound(Some(msg)) => match on_inbound(msg).await {
-                    VoiceDrainInboundDecision::Continue => {}
-                    VoiceDrainInboundDecision::ForceStop => {
+                    AudioDrainInboundDecision::Continue => {}
+                    AudioDrainInboundDecision::ForceStop => {
                         stage2_cancelled = true;
                         self.corrector_cancel.cancel();
                     }
-                    VoiceDrainInboundDecision::AbortWith(o) => {
+                    AudioDrainInboundDecision::AbortWith(o) => {
                         outcome = o;
                         stage2_cancelled = true;
                         self.corrector_cancel.cancel();
                     }
                 },
                 Stage2Tick::Inbound(None) => {
-                    outcome = VoiceDrainOutcome::ClientEof;
+                    outcome = AudioDrainOutcome::ClientEof;
                     stage2_cancelled = true;
                     self.corrector_cancel.cancel();
                 }
@@ -1983,8 +1983,8 @@ impl VoiceActiveSession {
             SessionPipeline::CloudOnly { .. } => self.last_local_asr_gen,
         };
 
-        if outcome == VoiceDrainOutcome::Completed {
-            let stopped = ServerEvent::voice_status(
+        if outcome == AudioDrainOutcome::Completed {
+            let stopped = ServerEvent::audio_status(
                 session_id,
                 SessionState::Stopped,
                 TapState::Idle,
@@ -1996,7 +1996,7 @@ impl VoiceActiveSession {
             self.send_event(stopped).await;
         }
 
-        VoiceDrainResult {
+        AudioDrainResult {
             consumers: reclaimed_consumers,
             last_local_asr_gen: last_gen,
             outcome,
@@ -2004,36 +2004,36 @@ impl VoiceActiveSession {
     }
 }
 
-/// Decision returned by `CoreEngine` when an `IpcInbound` arrives during Voice Stage 1/2 drain.
+/// Decision returned by `CoreEngine` when an `IpcInbound` arrives during Audio Stage 1/2 drain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VoiceDrainInboundDecision {
+pub enum AudioDrainInboundDecision {
     Continue,
     ForceStop,
-    AbortWith(VoiceDrainOutcome),
+    AbortWith(AudioDrainOutcome),
 }
 
-/// Exit reason of `VoiceActiveSession::stop_and_drain` (ADV-01).
+/// Exit reason of `AudioActiveSession::stop_and_drain` (ADV-01).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VoiceDrainOutcome {
+pub enum AudioDrainOutcome {
     Completed,
     ReplacedClient,
     ClientEof,
     ShutdownRequested,
 }
 
-/// Result returned when `VoiceActiveSession::stop_and_drain` completes.
-pub struct VoiceDrainResult {
+/// Result returned when `AudioActiveSession::stop_and_drain` completes.
+pub struct AudioDrainResult {
     pub consumers: Option<AudioConsumers>,
     pub last_local_asr_gen: u64,
-    pub outcome: VoiceDrainOutcome,
+    pub outcome: AudioDrainOutcome,
 }
 
-/// Start a Voice (`v2`) session. Always emits initial `Status(Recording)` (or `Error` + `Status(Stopped)`
+/// Start an Audio (`v2`) session. Always emits initial `Status(Recording)` (or `Error` + `Status(Stopped)`
 /// on failure) and never drops `AudioConsumers`.
-pub async fn start_voice_session(
-    params: VoiceStartParams,
-) -> Result<VoiceActiveSession, VoiceStartFailure> {
-    let VoiceStartParams {
+pub async fn start_audio_session(
+    params: AudioStartParams,
+) -> Result<AudioActiveSession, AudioStartFailure> {
+    let AudioStartParams {
         session_id,
         client_id,
         target,
@@ -2121,7 +2121,7 @@ pub async fn start_voice_session(
 
     // 2. Attempt on-demand local Paraformer INT8 session (4,096 lag); fall back to cloud-only if missing.
     let local_session_res = match local_asr.as_ref() {
-        Some(mgr) => mgr.start_session_with_params(LocalAsrSessionParams::voice(paraformer_dir)),
+        Some(mgr) => mgr.start_session_with_params(LocalAsrSessionParams::audio(paraformer_dir)),
         None => Err(LocalAsrError::ModelNotFound {
             model_dir: PathBuf::from(crate::credentials::PARAFORMER_MODEL_SUBDIR),
             missing_files: vec![crate::credentials::PARAFORMER_FILE_ENCODER.to_owned()],
@@ -2263,7 +2263,7 @@ pub async fn start_voice_session(
                     })
                     .await;
                 let _ = outbound_tx
-                    .send(ServerEvent::voice_status(
+                    .send(ServerEvent::audio_status(
                         session_id,
                         SessionState::Stopped,
                         TapState::Idle,
@@ -2273,7 +2273,7 @@ pub async fn start_voice_session(
                         true,
                     ))
                     .await;
-                return Err(VoiceStartFailure { consumers });
+                return Err(AudioStartFailure { consumers });
             };
 
             let asr_cfg = AsrSessionConfig {
@@ -2301,7 +2301,7 @@ pub async fn start_voice_session(
                         })
                         .await;
                     let _ = outbound_tx
-                        .send(ServerEvent::voice_status(
+                        .send(ServerEvent::audio_status(
                             session_id,
                             SessionState::Stopped,
                             TapState::Idle,
@@ -2311,7 +2311,7 @@ pub async fn start_voice_session(
                             offline_local_only,
                         ))
                         .await;
-                    return Err(VoiceStartFailure { consumers });
+                    return Err(AudioStartFailure { consumers });
                 }
             };
             warmup_tasks.push(actor.spawn_warmup(warmup_cancel.clone()));
@@ -2429,7 +2429,7 @@ pub async fn start_voice_session(
                 })
                 .await;
             let _ = outbound_tx
-                .send(ServerEvent::voice_status(
+                .send(ServerEvent::audio_status(
                     session_id,
                     SessionState::Stopped,
                     TapState::Idle,
@@ -2439,7 +2439,7 @@ pub async fn start_voice_session(
                     offline_local_only,
                 ))
                 .await;
-            return Err(VoiceStartFailure { consumers });
+            return Err(AudioStartFailure { consumers });
         }
         Err(join_err) => {
             cleanup_failed_start(
@@ -2460,7 +2460,7 @@ pub async fn start_voice_session(
                 })
                 .await;
             let _ = outbound_tx
-                .send(ServerEvent::voice_status(
+                .send(ServerEvent::audio_status(
                     session_id,
                     SessionState::Stopped,
                     TapState::Idle,
@@ -2470,7 +2470,7 @@ pub async fn start_voice_session(
                     offline_local_only,
                 ))
                 .await;
-            return Err(VoiceStartFailure { consumers });
+            return Err(AudioStartFailure { consumers });
         }
     };
     let gtcrn_active = vad_thread.is_gtcrn_active();
@@ -2496,14 +2496,14 @@ pub async fn start_voice_session(
                     message: format!("无法启动语音 DSP 线程: {err}"),
                 })
                 .await;
-            panic!("failed to spawn voice DSP OS thread: {err}");
+            panic!("failed to spawn audio DSP OS thread: {err}");
         }
     };
 
     ingress.set_capturing(true);
     ingress.set_target_output_running(true);
 
-    let sess = VoiceActiveSession {
+    let sess = AudioActiveSession {
         session_id,
         client_id,
         target_desc,
@@ -2539,7 +2539,7 @@ pub async fn start_voice_session(
 }
 
 // ============================================================================
-// Voice Session Helper Functions (Zero-Regression from v2)
+// Audio Session Helper Functions (Zero-Regression from v2)
 // ============================================================================
 
 fn concat_overlap_pcm(overlap: &[i16], clean_pcm: &[i16]) -> Vec<i16> {

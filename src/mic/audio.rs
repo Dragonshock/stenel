@@ -1246,7 +1246,7 @@ fn make_sinc_resampler(
     ) {
         Ok(r) => r,
         Err(err) => {
-            eprintln!("emacs-meeting-audio: SincFixedIn init failed for sr={sr} ch={channels}: {err}");
+            eprintln!("stenel-mic-dsp: SincFixedIn init failed for sr={sr} ch={channels}: {err}");
             return None;
         }
     };
@@ -2670,7 +2670,7 @@ impl DspThreadHandle {
             });
 
         let join = thread::Builder::new()
-            .name("em-audio-dsp".to_string())
+            .name("st-mic-dsp".to_string())
             .spawn(move || {
                 platform::elevate_dsp_thread_qos();
                 let mut core = DspCore::new(aec, config, initial_latencies);
@@ -2708,7 +2708,7 @@ impl DspThreadHandle {
                     if periodic_due || critical_due {
                         let tag = if critical_due { "anomaly" } else { "periodic" };
                         eprintln!(
-                            "emacs-meeting-audio: metrics({tag}) {}",
+                            "stenel-mic-dsp: metrics({tag}) {}",
                             snap.format_summary()
                         );
                         last_logged_snap = snap;
@@ -2742,7 +2742,7 @@ impl DspThreadHandle {
                 // Emit final structured summary of all 10 D1 metrics on thread exit.
                 let final_snap = consumers.shared.metrics.snapshot();
                 eprintln!(
-                    "emacs-meeting-audio: metrics(stop) {}",
+                    "stenel-mic-dsp: metrics(stop) {}",
                     final_snap.format_summary()
                 );
 
@@ -2767,7 +2767,7 @@ impl DspThreadHandle {
     pub fn stop_and_reclaim(self) -> AudioConsumers {
         self.stop_mode.store(STOP_IMMEDIATE, Ordering::Release);
         self.shared.wake.notify_force();
-        self.join.join().expect("em-audio-dsp thread panicked")
+        self.join.join().expect("st-mic-dsp thread panicked")
     }
 
     /// Drain all currently queued SPSC frames (and absorption tail) before exiting and closing `audio -> vad`.
@@ -2776,7 +2776,7 @@ impl DspThreadHandle {
     pub fn drain_and_reclaim(self) -> AudioConsumers {
         self.stop_mode.store(STOP_DRAIN, Ordering::Release);
         self.shared.wake.notify_force();
-        self.join.join().expect("em-audio-dsp thread panicked")
+        self.join.join().expect("st-mic-dsp thread panicked")
     }
 }
 
@@ -2830,7 +2830,7 @@ mod tests {
 
     /// Test 1: Synthetic 48 kHz loudspeaker echo (25 ms acoustic delay + attenuation mixed into
     /// near-end mic) verifies > 10 dB ERLE suppression during far-only playback AND preservation
-    /// of near-end human voice energy during double-talk.
+    /// of near-end human audio energy during double-talk.
     #[test]
     fn aec3_synthetic_48k_echo_suppression_and_double_talk() {
         let total_sec = 6;
@@ -2864,7 +2864,7 @@ mod tests {
             far_r[i] = (gain * lp_r).clamp(-0.9, 0.9);
         }
 
-        // Near-end human voice enters during the final 2 seconds (t = 4.0s .. 6.0s) for double-talk.
+        // Near-end human audio enters during the final 2 seconds (t = 4.0s .. 6.0s) for double-talk.
         let mut rng_near = Rng::new(0x1357_9BDF_2468_ACE0);
         let dt_start = 4 * 48_000;
         let mut near_voice = vec![0.0f32; total_samples];
@@ -3008,7 +3008,7 @@ mod tests {
             "expected aec_converged to become true after adaptation"
         );
 
-        // Double-talk check (t = 4.3s .. 5.8s): near-end human voice must retain substantial energy!
+        // Double-talk check (t = 4.3s .. 5.8s): near-end human audio must retain substantial energy!
         let dt_start_f = 430;
         let dt_end_f = 580;
         let mut dt_out = Vec::new();
@@ -3016,17 +3016,17 @@ mod tests {
             dt_out.extend_from_slice(&frames[f + absorb_off].pcm_16k_f32);
         }
         let mut ds_voice = Downsampler3To1::new();
-        let mut voice_ref_16k = Vec::new();
+        let mut audio_ref_16k = Vec::new();
         for f in 0..total_frames {
             let off = f * INTERNAL_FRAME_SAMPLES;
             let mut block = [0.0f32; INTERNAL_FRAME_SAMPLES];
             block.copy_from_slice(&near_voice[off..off + INTERNAL_FRAME_SAMPLES]);
             ds_voice.process_frame(&block, &mut tmp_16k);
-            voice_ref_16k.extend_from_slice(&tmp_16k);
+            audio_ref_16k.extend_from_slice(&tmp_16k);
         }
-        let voice_ref_rms = rms_energy(&voice_ref_16k[dt_start_f * 160..dt_end_f * 160]);
+        let audio_ref_rms = rms_energy(&audio_ref_16k[dt_start_f * 160..dt_end_f * 160]);
         let dt_out_rms = rms_energy(&dt_out);
-        let retention_ratio = dt_out_rms / voice_ref_rms.max(1e-9);
+        let retention_ratio = dt_out_rms / audio_ref_rms.max(1e-9);
         eprintln!(
             "AEC3 metrics: rel_ppm={}, resets={}, far_underruns={}, eff_delay={}ms, raw_delay={}ms, absorb={}",
             ingress.metrics().last_far_rel_ratio_ppm.load(Ordering::Relaxed),
@@ -3037,17 +3037,17 @@ mod tests {
             ingress.metrics().current_absorb_frames.load(Ordering::Relaxed),
         );
         eprintln!(
-            "AEC3 double-talk preservation: voice_ref_rms={voice_ref_rms:.5}, dt_out_rms={dt_out_rms:.5}, retention={retention_ratio:.2}, dt_vs_residual={:.2} dB",
+            "AEC3 double-talk preservation: audio_ref_rms={audio_ref_rms:.5}, dt_out_rms={dt_out_rms:.5}, retention={retention_ratio:.2}, dt_vs_residual={:.2} dB",
             20.0 * (dt_out_rms / p_out.max(1e-9)).log10()
         );
 
         assert!(
             retention_ratio > 0.35,
-            "near-end voice energy crushed during double-talk: retention={retention_ratio:.3}"
+            "near-end audio energy crushed during double-talk: retention={retention_ratio:.3}"
         );
         assert!(
             dt_out_rms > p_out * 3.0,
-            "double-talk voice should clearly stand above residual echo ({dt_out_rms:.5} vs {p_out:.5})"
+            "double-talk audio should clearly stand above residual echo ({dt_out_rms:.5} vs {p_out:.5})"
         );
     }
 
@@ -3829,7 +3829,7 @@ mod tests {
     }
 
     /// Bug #4 Regression: Mono-render + `TransparentModeType::Hmm` prevents 2-second stereo
-    /// re-init voice crushing under uncorrelated far playback (headset fallback) and never
+    /// re-init audio crushing under uncorrelated far playback (headset fallback) and never
     /// mistakes default non-zero `delay_ms` for real convergence.
     #[test]
     fn bug4_hmm_mono_aec3_no_2s_reinit_and_convergence_truthful() {
@@ -3864,16 +3864,16 @@ mod tests {
             "update_convergence must NOT report converged during initial 100 ms adaptation"
         );
 
-        // Part B: 5.0 s of uncorrelated stereo far playback + continuous near-end human-like voice
-        // (zero acoustic echo in mic). With mono render + HMM transparent mode, near-end voice
+        // Part B: 5.0 s of uncorrelated stereo far playback + continuous near-end human-like audio
+        // (zero acoustic echo in mic). With mono render + HMM transparent mode, near-end audio
         // must NOT suffer 6-10 s -10..-36 dB crushing and convergence must unlock cleanly.
         let mut aec_no_echo = SonoraAec3::new();
         let mut rng_l = Rng::new(0x1111_2222_3333_4444);
         let mut rng_r = Rng::new(0x5555_6666_7777_8888);
         let mut rng_v = Rng::new(0x9999_AAAA_BBBB_CCCC);
         let mut lp_v = 0.0f32;
-        let mut voice_in_2_5s = Vec::new();
-        let mut voice_out_2_5s = Vec::new();
+        let mut audio_in_2_5s = Vec::new();
+        let mut audio_out_2_5s = Vec::new();
         let mut converged_in_last_2s = 0usize;
 
         for f in 0..500 {
@@ -3886,7 +3886,7 @@ mod tests {
                 // Distinct stereo L/R far content that previously triggered 2 s stereo re-init.
                 fl[i] = 0.35 * rng_l.next_f32();
                 fr[i] = 0.35 * rng_r.next_f32();
-                // Independent near-end voice (zero echo!).
+                // Independent near-end audio (zero echo!).
                 let raw_v = 0.45 * rng_v.next_f32()
                     + 0.30 * (2.0 * PI * 240.0 * t).sin()
                     + 0.25 * (2.0 * PI * 520.0 * t).sin();
@@ -3900,24 +3900,24 @@ mod tests {
             aec_no_echo.update_convergence(true);
 
             if f >= 200 {
-                voice_in_2_5s.extend_from_slice(&nv_orig);
-                voice_out_2_5s.extend_from_slice(&nv);
+                audio_in_2_5s.extend_from_slice(&nv_orig);
+                audio_out_2_5s.extend_from_slice(&nv);
             }
             if f >= 300 && aec_no_echo.is_converged() {
                 converged_in_last_2s += 1;
             }
         }
 
-        let in_rms = rms_energy(&voice_in_2_5s);
-        let out_rms = rms_energy(&voice_out_2_5s);
+        let in_rms = rms_energy(&audio_in_2_5s);
+        let out_rms = rms_energy(&audio_out_2_5s);
         let gain_db = 20.0 * (out_rms / in_rms.max(1e-9)).log10();
         eprintln!(
-            "Bug #4 HMM mono no-echo voice test (2.0..5.0s): in_rms={in_rms:.5}, out_rms={out_rms:.5}, gain={gain_db:.2} dB, converged_last_2s={converged_in_last_2s}/200, stats={:?}",
+            "Bug #4 HMM mono no-echo audio test (2.0..5.0s): in_rms={in_rms:.5}, out_rms={out_rms:.5}, gain={gain_db:.2} dB, converged_last_2s={converged_in_last_2s}/200, stats={:?}",
             aec_no_echo.statistics()
         );
         assert!(
             gain_db > -6.0,
-            "near-end voice should NOT be crushed under no-echo uncorrelated far playback: gain={gain_db:.2} dB"
+            "near-end audio should NOT be crushed under no-echo uncorrelated far playback: gain={gain_db:.2} dB"
         );
         assert!(
             converged_in_last_2s >= 180,

@@ -1,13 +1,13 @@
-//! End-to-end Rust integration tests for `emacs_speech_core`:
+//! End-to-end Rust integration tests for `stenel_core`:
 //! - UDS `hello` push on connect + `hello` -> `hello_ack` + `shutdown` -> `shutdown_ack`
-//! - 60 s idle auto-exit (tested with short timeout & `EMACS_SPEECH_IDLE_EXIT_SECS`)
+//! - 60 s idle auto-exit (tested with short timeout & `STENEL_IDLE_EXIT_SECS`)
 //! - UDS EOF instant `stop_capture` + process exit vs `Replaced` client lease handoff
 //! - 0 ms `stop_session` hardware release + Stage 1/2 drain completeness
-//! - `meeting` / `voice` mutual exclusion (`session_conflict`) during recording & draining
+//! - `mic` / `audio` mutual exclusion (`session_conflict`) during recording & draining
 //! - Graceful offline degradation (`offline_local_only = true`, `corrector_state = disabled`)
 //! - `list_audio_processes`, `update_targets`, `context_snapshot`
-//! - Real dual-mode pipelines (v1 meeting + v2 voice progressive `rev=101`/`102` + cross-mode Paraformer hot reuse)
-//! - Direct C ABI symbol verification (`es_core_create` .. `es_core_destroy`)
+//! - Real dual-mode pipelines (v1 mic + v2 audio progressive `rev=101`/`102` + cross-mode Paraformer hot reuse)
+//! - Direct C ABI symbol verification (`stenel_core_create` .. `stenel_core_destroy`)
 
 use std::ffi::{CString, c_char, c_void};
 use std::fs;
@@ -20,20 +20,20 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UnixStream};
 
-use emacs_speech_core::credentials::{ModelAssetPaths, ResolvedCredentials};
-use emacs_speech_core::ipc::{
+use stenel_core::credentials::{ModelAssetPaths, ResolvedCredentials};
+use stenel_core::ipc::{
     AudioProcessInfo, CaptureTarget, ClientCommand, ContextEntry, ContextOrigin, CorrectorState,
     IpcPaths, ServerEvent, SessionMode, SessionState, StartAsrConfig, StartCorrectorConfig,
     TargetFilter, TargetMode, error_code, resolve_darwin_user_temp_dir, serialize_audio_processes,
 };
-use emacs_speech_core::local_asr::LocalAsrConfig;
-use emacs_speech_core::{
-    CoreEngine, CoreEngineConfig, ES_EXIT_REASON_CLIENT_EOF, ES_EXIT_REASON_IDLE_TIMEOUT,
-    ES_EXIT_REASON_SHUTDOWN_CMD, ES_OK, EsAudioControlCallbacks, SpeechControlBridge,
-    es_audio_push_meeting_far, es_audio_push_meeting_near, es_audio_push_voice_system,
-    es_audio_report_error, es_audio_report_processes, es_audio_report_tcc,
-    es_audio_report_voice_stream_event, es_audio_update_meeting_latencies, es_core_create,
-    es_core_destroy, es_core_shutdown, es_core_start_ipc,
+use stenel_core::local_asr::LocalAsrConfig;
+use stenel_core::{
+    CoreEngine, CoreEngineConfig, STENEL_EXIT_REASON_CLIENT_EOF, STENEL_EXIT_REASON_IDLE_TIMEOUT,
+    STENEL_EXIT_REASON_SHUTDOWN_CMD, STENEL_OK, StenelAudioControlCallbacks, StenelControlBridge,
+    stenel_audio_push_mic_far, stenel_audio_push_mic_near, stenel_audio_push_system_audio,
+    stenel_audio_report_error, stenel_audio_report_processes, stenel_audio_report_tcc,
+    stenel_audio_report_stream_event, stenel_audio_update_mic_latencies, stenel_core_create,
+    stenel_core_destroy, stenel_core_shutdown, stenel_core_start_ipc,
 };
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -73,8 +73,8 @@ fn test_models_dir_with_silero() -> Option<PathBuf> {
 
 #[derive(Default)]
 struct RecordingBridge {
-    meeting_starts: AtomicUsize,
-    voice_starts: AtomicUsize,
+    mic_starts: AtomicUsize,
+    audio_starts: AtomicUsize,
     target_updates: Mutex<Vec<CaptureTarget>>,
     stop_calls: AtomicUsize,
     stop_times: Mutex<Vec<Instant>>,
@@ -110,16 +110,16 @@ impl RecordingBridge {
     }
 }
 
-impl SpeechControlBridge for RecordingBridge {
-    fn start_meeting_capture(&self) {
-        self.meeting_starts.fetch_add(1, Ordering::AcqRel);
+impl StenelControlBridge for RecordingBridge {
+    fn start_mic_capture(&self) {
+        self.mic_starts.fetch_add(1, Ordering::AcqRel);
     }
 
-    fn start_voice_capture(&self, _target: &CaptureTarget) {
-        self.voice_starts.fetch_add(1, Ordering::AcqRel);
+    fn start_audio_capture(&self, _target: &CaptureTarget) {
+        self.audio_starts.fetch_add(1, Ordering::AcqRel);
     }
 
-    fn update_voice_targets(&self, target: &CaptureTarget) {
+    fn update_audio_targets(&self, target: &CaptureTarget) {
         self.target_updates.lock().unwrap().push(target.clone());
     }
 
@@ -389,7 +389,7 @@ async fn uds_handshake_hello_push_hello_ack_and_shutdown() {
         } if req_id == "h-1" && hv == "0.9.9-test"
     ));
 
-    // 3. `shutdown` command -> `shutdown_ack` + `ES_EXIT_REASON_SHUTDOWN_CMD`
+    // 3. `shutdown` command -> `shutdown_ack` + `STENEL_EXIT_REASON_SHUTDOWN_CMD`
     client
         .send(&ClientCommand::Shutdown {
             req_id: "sd-1".into(),
@@ -412,7 +412,7 @@ async fn uds_handshake_hello_push_hello_ack_and_shutdown() {
         .wait_for_exit(Duration::from_secs(2))
         .await
         .expect("ordered exit requested");
-    assert_eq!(reason, ES_EXIT_REASON_SHUTDOWN_CMD);
+    assert_eq!(reason, STENEL_EXIT_REASON_SHUTDOWN_CMD);
     engine.shutdown();
 }
 
@@ -440,7 +440,7 @@ async fn idle_auto_exit_fires_after_timeout_and_closes_listener() {
         .wait_for_exit(Duration::from_secs(2))
         .await
         .expect("idle auto-exit should fire");
-    assert_eq!(reason, ES_EXIT_REASON_IDLE_TIMEOUT);
+    assert_eq!(reason, STENEL_EXIT_REASON_IDLE_TIMEOUT);
 
     // UDS listener must be dropped so new connect fails (no TOCTOU window).
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -482,14 +482,14 @@ async fn uds_eof_exits_immediately_while_replaced_client_transfers_lease() {
         "Replaced client must NOT exit helper"
     );
 
-    // Client 2 drops (EOF) -> MUST immediately trigger ES_EXIT_REASON_CLIENT_EOF (< 250 ms)!
+    // Client 2 drops (EOF) -> MUST immediately trigger STENEL_EXIT_REASON_CLIENT_EOF (< 250 ms)!
     let t0 = Instant::now();
     drop(c2);
     let reason = bridge
         .wait_for_exit(Duration::from_millis(500))
         .await
         .expect("EOF should trigger immediate exit");
-    assert_eq!(reason, ES_EXIT_REASON_CLIENT_EOF);
+    assert_eq!(reason, STENEL_EXIT_REASON_CLIENT_EOF);
     assert!(t0.elapsed() < Duration::from_millis(400));
     assert!(bridge.stop_calls.load(Ordering::Acquire) >= 1);
     engine.shutdown();
@@ -557,11 +557,11 @@ async fn list_audio_processes_and_update_targets_roundtrip() {
         }
     );
 
-    // 2. Start voice session -> update_targets -> verify session_conflict for meeting!
+    // 2. Start audio session -> update_targets -> verify session_conflict for mic!
     client
         .send(&ClientCommand::StartSession {
             session_id: "v-1".into(),
-            mode: SessionMode::Voice,
+            mode: SessionMode::Audio,
             asr: StartAsrConfig {
                 model: "qwen-audio-3.0-asr-flash".into(),
             },
@@ -588,21 +588,21 @@ async fn list_audio_processes_and_update_targets_roundtrip() {
     assert!(evs.iter().any(|e| matches!(
         e,
         ServerEvent::Status {
-            mode: Some(SessionMode::Voice),
+            mode: Some(SessionMode::Audio),
             state: SessionState::Recording,
             aec_active: None,
             tcc_mic: None,
             ..
         }
     )));
-    assert_eq!(bridge.voice_starts.load(Ordering::Acquire), 1);
-    assert_eq!(bridge.meeting_starts.load(Ordering::Acquire), 0);
+    assert_eq!(bridge.audio_starts.load(Ordering::Acquire), 1);
+    assert_eq!(bridge.mic_starts.load(Ordering::Acquire), 0);
 
-    // Try starting meeting while voice is active -> MUST return session_conflict!
+    // Try starting mic while audio is active -> MUST return session_conflict!
     client
         .send(&ClientCommand::StartSession {
             session_id: "m-conflict".into(),
-            mode: SessionMode::Meeting,
+            mode: SessionMode::Mic,
             asr: StartAsrConfig {
                 model: "qwen-audio-3.0-asr-flash".into(),
             },
@@ -628,7 +628,7 @@ async fn list_audio_processes_and_update_targets_roundtrip() {
         } if code == error_code::SESSION_CONFLICT
     )));
 
-    // update_targets while voice is active
+    // update_targets while audio is active
     client
         .send(&ClientCommand::UpdateTargets {
             session_id: "v-1".into(),
@@ -650,7 +650,7 @@ async fn list_audio_processes_and_update_targets_roundtrip() {
     assert!(!upd_evs.is_empty());
     assert_eq!(bridge.target_updates.lock().unwrap().len(), 1);
 
-    // Stop voice session cleanly
+    // Stop audio session cleanly
     client
         .send(&ClientCommand::StopSession {
             session_id: "v-1".into(),
@@ -680,7 +680,7 @@ async fn list_audio_processes_and_update_targets_roundtrip() {
 }
 
 #[tokio::test]
-async fn offline_degradation_meeting_and_voice_reuse_shared_paraformer() {
+async fn offline_degradation_mic_and_audio_reuse_shared_paraformer() {
     let Some(models_dir) = test_models_dir_with_silero() else {
         eprintln!("skipping test: silero_vad_16k.onnx not present");
         return;
@@ -711,11 +711,11 @@ async fn offline_degradation_meeting_and_voice_reuse_shared_paraformer() {
     let mut client = TestClient::connect(&paths.socket_path).await;
     let _ = client.recv_event(Duration::from_secs(1)).await.unwrap();
 
-    // 1. Meeting mode with NO credentials -> offline_local_only = true, corrector_state = disabled
+    // 1. Mic mode with NO credentials -> offline_local_only = true, corrector_state = disabled
     client
         .send(&ClientCommand::StartSession {
             session_id: "m-off".into(),
-            mode: SessionMode::Meeting,
+            mode: SessionMode::Mic,
             asr: StartAsrConfig {
                 model: "qwen-audio-3.0-asr-flash".into(),
             },
@@ -742,7 +742,7 @@ async fn offline_degradation_meeting_and_voice_reuse_shared_paraformer() {
     assert!(m_evs.iter().any(|e| matches!(
         e,
         ServerEvent::Status {
-            mode: Some(SessionMode::Meeting),
+            mode: Some(SessionMode::Mic),
             state: SessionState::Recording,
             corrector_state: CorrectorState::Disabled,
             offline_local_only: true,
@@ -761,7 +761,7 @@ async fn offline_degradation_meeting_and_voice_reuse_shared_paraformer() {
     // Wait briefly for Paraformer cold load on background thread
     tokio::time::sleep(Duration::from_millis(900)).await;
 
-    // ContextSnapshot during meeting recording
+    // ContextSnapshot during mic recording
     client
         .send(&ClientCommand::ContextSnapshot {
             session_id: "m-off".into(),
@@ -773,7 +773,7 @@ async fn offline_degradation_meeting_and_voice_reuse_shared_paraformer() {
         })
         .await;
 
-    // Stop meeting
+    // Stop mic
     client
         .send(&ClientCommand::StopSession {
             session_id: "m-off".into(),
@@ -798,13 +798,13 @@ async fn offline_degradation_meeting_and_voice_reuse_shared_paraformer() {
             ..
         }
     )));
-    assert_eq!(bridge.meeting_starts.load(Ordering::Acquire), 1);
+    assert_eq!(bridge.mic_starts.load(Ordering::Acquire), 1);
 
-    // 2. Switch to Voice mode inside 60 s window -> MUST hot-reuse Paraformer (load_count == 1, hot_reuse >= 1)!
+    // 2. Switch to Audio mode inside 60 s window -> MUST hot-reuse Paraformer (load_count == 1, hot_reuse >= 1)!
     client
         .send(&ClientCommand::StartSession {
             session_id: "v-off".into(),
-            mode: SessionMode::Voice,
+            mode: SessionMode::Audio,
             asr: StartAsrConfig {
                 model: "qwen-audio-3.0-asr-flash".into(),
             },
@@ -824,7 +824,7 @@ async fn offline_degradation_meeting_and_voice_reuse_shared_paraformer() {
             matches!(
                 e,
                 ServerEvent::Status {
-                    mode: Some(SessionMode::Voice),
+                    mode: Some(SessionMode::Audio),
                     state: SessionState::Recording,
                     ..
                 }
@@ -834,7 +834,7 @@ async fn offline_degradation_meeting_and_voice_reuse_shared_paraformer() {
     assert!(v_evs.iter().any(|e| matches!(
         e,
         ServerEvent::Status {
-            mode: Some(SessionMode::Voice),
+            mode: Some(SessionMode::Audio),
             state: SessionState::Recording,
             corrector_state: CorrectorState::Disabled,
             offline_local_only: true,
@@ -843,13 +843,13 @@ async fn offline_degradation_meeting_and_voice_reuse_shared_paraformer() {
             ..
         }
     )));
-    assert_eq!(bridge.meeting_starts.load(Ordering::Acquire), 1);
-    assert_eq!(bridge.voice_starts.load(Ordering::Acquire), 1);
+    assert_eq!(bridge.mic_starts.load(Ordering::Acquire), 1);
+    assert_eq!(bridge.audio_starts.load(Ordering::Acquire), 1);
 
     // Wait briefly so es-local-asr processes StartSession and updates hot_reuse_count
     tokio::time::sleep(Duration::from_millis(150)).await;
     let stats = engine.local_asr_manager().unwrap().stats();
-    assert_eq!(stats.load_count, 1, "Paraformer must load only ONCE across meeting->voice switch");
+    assert_eq!(stats.load_count, 1, "Paraformer must load only ONCE across mic->audio switch");
     assert!(
         stats.hot_reuse_count >= 1,
         "Paraformer must hot-reuse on mode switch, stats={stats:?}"
@@ -876,7 +876,7 @@ async fn offline_degradation_meeting_and_voice_reuse_shared_paraformer() {
 }
 
 #[tokio::test]
-async fn voice_progressive_rev101_rev102_and_zero_ms_stop_with_drain() {
+async fn audio_progressive_rev101_rev102_and_zero_ms_stop_with_drain() {
     let Some(models_dir) = test_models_dir_with_silero() else {
         eprintln!("skipping test: silero_vad_16k.onnx not present");
         return;
@@ -899,7 +899,7 @@ async fn voice_progressive_rev101_rev102_and_zero_ms_stop_with_drain() {
     )
     .await;
 
-    let td = TempIpcDir::new("voice-e2e");
+    let td = TempIpcDir::new("audio-e2e");
     let mut cfg = CoreEngineConfig::new("0.1.0", None);
     cfg.idle_exit_timeout = Some(Duration::from_secs(60));
     cfg.default_models_dir = Some(models_dir);
@@ -928,7 +928,7 @@ async fn voice_progressive_rev101_rev102_and_zero_ms_stop_with_drain() {
     client
         .send(&ClientCommand::StartSession {
             session_id: "v-e2e".into(),
-            mode: SessionMode::Voice,
+            mode: SessionMode::Audio,
             asr: StartAsrConfig {
                 model: "qwen-audio-3.0-asr-flash".into(),
             },
@@ -961,7 +961,7 @@ async fn voice_progressive_rev101_rev102_and_zero_ms_stop_with_drain() {
         let host_ns = (idx as u64 + 1) * 10_000_000;
         let _ = engine
             .ingress()
-            .voice
+            .audio
             .push_system(chunk, Some(chunk), host_ns, (idx * 160) as f64, 16_000, 1);
         if idx % 16 == 15 {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -983,7 +983,7 @@ async fn voice_progressive_rev101_rev102_and_zero_ms_stop_with_drain() {
     client
         .send(&ClientCommand::StartSession {
             session_id: "m-during-drain".into(),
-            mode: SessionMode::Meeting,
+            mode: SessionMode::Mic,
             asr: StartAsrConfig {
                 model: "qwen-audio-3.0-asr-flash".into(),
             },
@@ -1067,7 +1067,7 @@ async fn voice_progressive_rev101_rev102_and_zero_ms_stop_with_drain() {
     let uf = drain_evs
         .iter()
         .find(|e| matches!(e, ServerEvent::UtteranceFinal { .. }))
-        .expect("expected UtteranceFinal during voice drain");
+        .expect("expected UtteranceFinal during audio drain");
     let line = uf.to_ndjson_line().unwrap();
     assert!(!line.contains("start_ms"));
     assert!(!line.contains("end_ms"));
@@ -1089,7 +1089,7 @@ async fn voice_progressive_rev101_rev102_and_zero_ms_stop_with_drain() {
 
 fn generate_test_speech_16k() -> Vec<f32> {
     // Use macOS `say` to produce real 16 kHz human speech so real Silero VAD always triggers!
-    let tmp = std::env::temp_dir().join(format!("es-test-speech-{}.wav", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("st-test-speech-{}.wav", std::process::id()));
     let ok = std::process::Command::new("/usr/bin/say")
         .args([
             "-o",
@@ -1129,9 +1129,9 @@ struct CAbiMockCtx {
     stop_called: AtomicUsize,
 }
 
-unsafe extern "C" fn cb_start_meeting(_ctx: *mut c_void) {}
-unsafe extern "C" fn cb_start_voice(_ctx: *mut c_void, _mode: u32, _filter: *const c_char) {}
-unsafe extern "C" fn cb_update_voice(_ctx: *mut c_void, _mode: u32, _filter: *const c_char) {}
+unsafe extern "C" fn cb_start_mic(_ctx: *mut c_void) {}
+unsafe extern "C" fn cb_start_audio(_ctx: *mut c_void, _mode: u32, _filter: *const c_char) {}
+unsafe extern "C" fn cb_update_audio(_ctx: *mut c_void, _mode: u32, _filter: *const c_char) {}
 unsafe extern "C" fn cb_stop_capture(ctx: *mut c_void) {
     let st = unsafe { &*(ctx as *const CAbiMockCtx) };
     st.stop_called.fetch_add(1, Ordering::AcqRel);
@@ -1148,13 +1148,13 @@ fn c_abi_full_lifecycle_smoke_test() {
     let td = TempIpcDir::new("cabi");
     // SAFETY: Test binary runs single-threaded for env mutation or isolated env keys.
     unsafe {
-        std::env::set_var("ES_IPC_SOCKET_DIR", &td.0);
-        std::env::set_var("EMACS_SPEECH_IDLE_EXIT_SECS", "0.25");
+        std::env::set_var("STENEL_IPC_SOCKET_DIR", &td.0);
+        std::env::set_var("STENEL_IDLE_EXIT_SECS", "0.25");
     }
 
     let ver = CString::new("0.1.0-cabi").unwrap();
-    let handle = unsafe { es_core_create(std::ptr::null(), ver.as_ptr(), std::ptr::null()) };
-    assert!(!handle.is_null(), "es_core_create must return non-null");
+    let handle = unsafe { stenel_core_create(std::ptr::null(), ver.as_ptr(), std::ptr::null()) };
+    assert!(!handle.is_null(), "stenel_core_create must return non-null");
 
     let ctx = Box::new(CAbiMockCtx {
         exit_reason: AtomicU32::new(99),
@@ -1163,17 +1163,17 @@ fn c_abi_full_lifecycle_smoke_test() {
     });
     let ctx_ptr = (&*ctx as *const CAbiMockCtx) as *mut c_void;
 
-    let cbs = EsAudioControlCallbacks {
-        start_meeting_capture: Some(cb_start_meeting),
-        start_voice_capture: Some(cb_start_voice),
-        update_voice_targets: Some(cb_update_voice),
+    let cbs = StenelAudioControlCallbacks {
+        start_mic_capture: Some(cb_start_mic),
+        start_audio_capture: Some(cb_start_audio),
+        update_audio_targets: Some(cb_update_audio),
         stop_capture: Some(cb_stop_capture),
         list_audio_processes: Some(cb_list_procs),
         request_process_exit: Some(cb_request_exit),
     };
 
-    let rc = unsafe { es_core_start_ipc(handle, cbs, ctx_ptr) };
-    assert_eq!(rc, ES_OK);
+    let rc = unsafe { stenel_core_start_ipc(handle, cbs, ctx_ptr) };
+    assert_eq!(rc, STENEL_OK);
 
     // Exercise all C ABI ingress & diagnostic entry points safely (zero crash / UB).
     let samples = [0.0f32; 160];
@@ -1181,8 +1181,8 @@ fn c_abi_full_lifecycle_smoke_test() {
     let msg = CString::new("ok").unwrap();
     let empty_procs = CString::new("[]").unwrap();
     unsafe {
-        es_audio_push_meeting_near(handle, samples.as_ptr(), 160, 1_000, 0.0, 48_000, 1);
-        es_audio_push_meeting_far(
+        stenel_audio_push_mic_near(handle, samples.as_ptr(), 160, 1_000, 0.0, 48_000, 1);
+        stenel_audio_push_mic_far(
             handle,
             samples.as_ptr(),
             samples.as_ptr(),
@@ -1192,8 +1192,8 @@ fn c_abi_full_lifecycle_smoke_test() {
             48_000,
             1,
         );
-        es_audio_update_meeting_latencies(handle, 10_000, 5_000, 48_000, 48_000, 1);
-        es_audio_push_voice_system(
+        stenel_audio_update_mic_latencies(handle, 10_000, 5_000, 48_000, 48_000, 1);
+        stenel_audio_push_system_audio(
             handle,
             samples.as_ptr(),
             samples.as_ptr(),
@@ -1203,30 +1203,30 @@ fn c_abi_full_lifecycle_smoke_test() {
             48_000,
             1,
         );
-        es_audio_report_voice_stream_event(handle, 3, 1);
-        es_audio_report_tcc(handle, 1, 0, std::ptr::null());
-        es_audio_report_processes(handle, empty_procs.as_ptr());
-        es_audio_report_error(handle, code.as_ptr(), 0, msg.as_ptr());
+        stenel_audio_report_stream_event(handle, 3, 1);
+        stenel_audio_report_tcc(handle, 1, 0, std::ptr::null());
+        stenel_audio_report_processes(handle, empty_procs.as_ptr());
+        stenel_audio_report_error(handle, code.as_ptr(), 0, msg.as_ptr());
     }
 
-    // Verify EMACS_SPEECH_IDLE_EXIT_SECS=0.25 fires request_process_exit(ES_EXIT_REASON_IDLE_TIMEOUT)
+    // Verify STENEL_IDLE_EXIT_SECS=0.25 fires request_process_exit(STENEL_EXIT_REASON_IDLE_TIMEOUT)
     let start = Instant::now();
     while !ctx.exit_called.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(2) {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(
         ctx.exit_called.load(Ordering::Acquire),
-        "idle timeout via EMACS_SPEECH_IDLE_EXIT_SECS should trigger request_process_exit"
+        "idle timeout via STENEL_IDLE_EXIT_SECS should trigger request_process_exit"
     );
     assert_eq!(
         ctx.exit_reason.load(Ordering::Acquire),
-        ES_EXIT_REASON_IDLE_TIMEOUT
+        STENEL_EXIT_REASON_IDLE_TIMEOUT
     );
 
     unsafe {
-        es_core_shutdown(handle);
-        es_core_destroy(handle);
-        std::env::remove_var("ES_IPC_SOCKET_DIR");
-        std::env::remove_var("EMACS_SPEECH_IDLE_EXIT_SECS");
+        stenel_core_shutdown(handle);
+        stenel_core_destroy(handle);
+        std::env::remove_var("STENEL_IPC_SOCKET_DIR");
+        std::env::remove_var("STENEL_IDLE_EXIT_SECS");
     }
 }

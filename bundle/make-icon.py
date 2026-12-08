@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate a clean macOS AppIcon.icns for Emacs Speech Helper.
+"""Generate a clean macOS AppIcon.icns for Stenel Helper.
 
 Uses only the Python standard library plus macOS built-in `sips` and `iconutil`.
 No third-party pip packages are required.
@@ -213,7 +213,7 @@ def build_icns(output_path: pathlib.Path, master_size: int = 512) -> None:
     output_path = output_path.resolve()
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    with tempfile.TemporaryDirectory(prefix="emacs-speech-icon-", suffix=".noindex") as tmp:
+    with tempfile.TemporaryDirectory(prefix="stenel-icon-", suffix=".noindex") as tmp:
         tmp_dir = pathlib.Path(tmp)
         master_png = tmp_dir / "master.png"
         iconset_dir = tmp_dir / "AppIcon.iconset"
@@ -255,7 +255,7 @@ def build_icns(output_path: pathlib.Path, master_size: int = 512) -> None:
 def main(argv: list[str] | None = None) -> int:
     default_out = pathlib.Path(__file__).resolve().parent / "AppIcon.icns"
     parser = argparse.ArgumentParser(
-        description="Generate macOS AppIcon.icns for Emacs Speech Helper."
+        description="Generate macOS AppIcon.icns for Stenel Helper."
     )
     parser.add_argument(
         "-o",

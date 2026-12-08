@@ -6,7 +6,7 @@
 //!   zero WebRTC AEC3 (`sonora`), zero speaker-audibility muting gate.
 //! - **Hard real-time ingress (`AudioIngress::push_system`)**: strictly wait-free, zero heap
 //!   allocations, zero locks, safe to invoke directly from Core Audio HAL `@convention(c)` IOProc.
-//! - **Dedicated OS thread (`"evs-dsp"`, `QOS_CLASS_USER_INTERACTIVE`)**:
+//! - **Dedicated OS thread (`"st-audio-dsp"`, `QOS_CLASS_USER_INTERACTIVE`)**:
 //!   - 200 ms stall watchdog injecting up to 90 synthetic silence frames (900 ms) + 4 s long-pause
 //!     reset hint so pausing playback always flushes the final sentence cleanly without hanging;
 //!   - Tolerant `mSampleTime` discontinuity / pause-resume / Seek / topology-rebuild detection
@@ -363,7 +363,7 @@ mod platform {
         let _ = unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
     }
 
-    /// Wait-free IOProc -> `"evs-dsp"` wakeup primitive backed by Darwin `dispatch_semaphore`.
+    /// Wait-free IOProc -> `"st-audio-dsp"` wakeup primitive backed by Darwin `dispatch_semaphore`.
     /// When the DSP thread is active (`sleeping == false`), `notify()` executes a single atomic
     /// swap with zero syscalls and zero locks.
     pub(crate) struct WakeSignal {
@@ -497,7 +497,7 @@ mod platform {
 }
 
 // ============================================================================
-// Wait-Free SPSC Producer / Consumer Bridge (IOProc <-> "evs-dsp")
+// Wait-Free SPSC Producer / Consumer Bridge (IOProc <-> "st-audio-dsp")
 // ============================================================================
 
 struct SystemProducerSlot {
@@ -740,7 +740,7 @@ impl AudioIngress {
     }
 }
 
-/// Consumer half of the wait-free SPSC audio bridge, moved into `"evs-dsp"` per active session
+/// Consumer half of the wait-free SPSC audio bridge, moved into `"st-audio-dsp"` per active session
 /// and reclaimed cleanly on `AudioThreadHandle::stop_and_join`.
 pub struct AudioConsumers {
     left: Consumer<f32>,
@@ -1273,7 +1273,7 @@ impl DynamicResampler {
                 }
                 Err(err) => {
                     eprintln!(
-                        "evs-dsp: FftFixedIn init failed for sr={sr}, falling back to passthrough: {err}"
+                        "st-audio-dsp: FftFixedIn init failed for sr={sr}, falling back to passthrough: {err}"
                     );
                     self.mode = ResamplerMode::Passthrough16k;
                 }
@@ -1357,7 +1357,7 @@ impl DynamicResampler {
 }
 
 // ============================================================================
-// Core Synchronous DSP Processor (Used by "evs-dsp" & Deterministic Unit Tests)
+// Core Synchronous DSP Processor (Used by "st-audio-dsp" & Deterministic Unit Tests)
 // ============================================================================
 
 /// Stateful single-clock video audio DSP processor transforming raw Core Audio Process Tap blocks
@@ -1748,10 +1748,10 @@ impl AudioProcessor {
 }
 
 // ============================================================================
-// Dedicated OS Thread ("evs-dsp", QOS_CLASS_USER_INTERACTIVE) + Stall Watchdog
+// Dedicated OS Thread ("st-audio-dsp", QOS_CLASS_USER_INTERACTIVE) + Stall Watchdog
 // ============================================================================
 
-/// Handle owning the dedicated `"evs-dsp"` OS worker thread for an active capture session.
+/// Handle owning the dedicated `"st-audio-dsp"` OS worker thread for an active capture session.
 ///
 /// Consumes the single wait-free SPSC from Core Audio Process Tap, runs the 200 ms stall watchdog,
 /// and forwards 16 kHz [`VideoAudioFrame`]s to D2 VAD over a bounded `std::sync::mpsc::SyncSender`.
@@ -1762,7 +1762,7 @@ pub struct AudioThreadHandle {
 }
 
 impl AudioThreadHandle {
-    /// Spawn the dedicated `"evs-dsp"` OS thread consuming `consumers` and sending 10 ms
+    /// Spawn the dedicated `"st-audio-dsp"` OS thread consuming `consumers` and sending 10 ms
     /// [`VideoAudioFrame`]s to `frame_tx`.
     pub fn spawn(
         config: AudioConfig,
@@ -1774,7 +1774,7 @@ impl AudioThreadHandle {
         let shared = Arc::clone(&consumers.shared);
 
         let join = thread::Builder::new()
-            .name("evs-dsp".to_owned())
+            .name("st-audio-dsp".to_owned())
             .spawn(move || run_dsp_thread(config, consumers, frame_tx, worker_stop))?;
 
         Ok(Self {
@@ -1784,7 +1784,7 @@ impl AudioThreadHandle {
         })
     }
 
-    /// Signal `"evs-dsp"` to stop watchdog injection, drain remaining SPSC blocks, close the
+    /// Signal `"st-audio-dsp"` to stop watchdog injection, drain remaining SPSC blocks, close the
     /// downstream channel (triggering D2 `SessionStop`), join the OS thread, and reclaim
     /// [`AudioConsumers`] for the next session.
     pub fn stop_and_join(mut self) -> AudioConsumers {
@@ -1794,7 +1794,7 @@ impl AudioThreadHandle {
             .take()
             .expect("AudioThreadHandle already joined")
             .join()
-            .expect("evs-dsp thread panicked")
+            .expect("st-audio-dsp thread panicked")
     }
 }
 
@@ -1825,7 +1825,7 @@ fn send_frames_nonblocking(
                     .is_none_or(|prev| now.saturating_duration_since(prev) >= METRICS_CRITICAL_LOG_INTERVAL)
                 {
                     eprintln!(
-                        "evs-dsp: frame_tx full, dropped output frame (total_dropped={total_dropped})"
+                        "st-audio-dsp: frame_tx full, dropped output frame (total_dropped={total_dropped})"
                     );
                     *last_drop_warn_at = Some(now);
                 }
@@ -2046,7 +2046,7 @@ fn run_dsp_thread(
                 || (snap.has_fault_delta(&last_logged_snap)
                     && since_log >= METRICS_PERIODIC_LOG_INTERVAL);
             if should_log {
-                eprintln!("evs-dsp: {}", snap.format_summary());
+                eprintln!("st-audio-dsp: {}", snap.format_summary());
                 last_logged_snap = snap;
                 last_log_at = now;
             }
@@ -2097,10 +2097,10 @@ fn run_dsp_thread(
 
     let final_snap = metrics.snapshot();
     if final_snap.processed_blocks > 0 || final_snap.has_fault_delta(&last_logged_snap) {
-        eprintln!("evs-dsp: stop {}", final_snap.format_summary());
+        eprintln!("st-audio-dsp: stop {}", final_snap.format_summary());
     }
 
-    // Explicitly close `frame_tx` so D2 `"evs-vad"` observes channel closure and flushes SessionStop.
+    // Explicitly close `frame_tx` so D2 `"st-audio-vad"` observes channel closure and flushes SessionStop.
     drop(frame_tx);
     consumers
 }
@@ -2528,7 +2528,7 @@ mod tests {
         };
         let (ingress, consumers) = create_audio_bridge(&cfg);
         let (tx, rx) = std_mpsc::sync_channel(cfg.output_channel_capacity);
-        let handle = AudioThreadHandle::spawn(cfg, consumers, tx).expect("spawn evs-dsp");
+        let handle = AudioThreadHandle::spawn(cfg, consumers, tx).expect("spawn st-audio-dsp");
 
         ingress.set_target_output_running(true);
         ingress.set_capturing(true);

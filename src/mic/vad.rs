@@ -386,7 +386,7 @@ impl VadEngine {
         // D1 -> D2 residual-echo joint gate:
         // - Onset requires energy >= min_energy_dbfs (-68 dBFS electronic noise floor).
         // - Sustain/release paths (Speech / MaybeSilence) trust Silero v6.3's scale-invariant
-        //   probability without a hard energy veto, preventing mid-sentence weak-voice drop-outs.
+        //   probability without a hard energy veto, preventing mid-sentence weak-audio drop-outs.
         // - Raise Silero trigger threshold 0.50 -> 0.75 while far_active && !aec_converged.
         let echo_guard = far_active && !aec_converged;
         let trigger_thresh = if echo_guard {
@@ -499,7 +499,7 @@ impl VadEngine {
                     if new_sil >= self.config.hangover_frames {
                         // Hangover (default 20 frames = 640 ms): trim ONLY verified consecutive
                         // trailing silence beyond `keep_tail_frames` (never trimming intermediate
-                        // echo_guard voice frames) and hand trimmed tail frames to next Pre-roll.
+                        // echo_guard audio frames) and hand trimmed tail frames to next Pre-roll.
                         let trim_frames = new_trailing_sil.saturating_sub(self.config.keep_tail_frames);
                         self.finish_segment_with_tail_handover(
                             cur_idx,
@@ -537,9 +537,9 @@ impl VadEngine {
                 } else {
                     // Intermediate probability during echo_guard (`release_prob <= prob < echo_guard_trigger_prob`):
                     // Keep `silence_frames` frozen (never increment and never prematurely trigger
-                    // Hangover/SoftCut on weak near-end voice during un-converged echo_guard),
+                    // Hangover/SoftCut on weak near-end audio during un-converged echo_guard),
                     // reset `trailing_silence_frames = 0` so subsequent Hangover/SessionStop tail
-                    // trimming can NEVER chop off these weak-voice frames, and enforce `hard_cap_ms`
+                    // trimming can NEVER chop off these weak-audio frames, and enforce `hard_cap_ms`
                     // to guarantee bounded duration without deadlock.
                     let cur_idx = frame.frame_idx;
                     self.push_maybe_silence_tail(frame);
@@ -763,7 +763,7 @@ pub struct VadThreadHandle {
 }
 
 impl VadThreadHandle {
-    /// Load `config.model_path` and spawn the dedicated `"em-vad"` OS thread.
+    /// Load `config.model_path` and spawn the dedicated `"st-mic-vad"` OS thread.
     pub fn spawn(
         config: VadConfig,
         frame_rx: std_mpsc::Receiver<CleanAudioFrame>,
@@ -775,7 +775,7 @@ impl VadThreadHandle {
             .map_err(VadError::ThreadSpawn)
     }
 
-    /// Spawn the dedicated `"em-vad"` OS thread using a pre-loaded [`CompiledSileroModel`].
+    /// Spawn the dedicated `"st-mic-vad"` OS thread using a pre-loaded [`CompiledSileroModel`].
     pub fn spawn_with_model(
         model: CompiledSileroModel,
         config: VadConfig,
@@ -784,7 +784,7 @@ impl VadThreadHandle {
         max_utterance_ms: Arc<AtomicU64>,
     ) -> std::io::Result<Self> {
         let join = thread::Builder::new()
-            .name("em-vad".to_string())
+            .name("st-mic-vad".to_string())
             .spawn(move || {
                 let mut engine = VadEngine::new(&model, config, max_utterance_ms);
                 let mut scratch_events = Vec::with_capacity(24);
@@ -814,7 +814,7 @@ impl VadThreadHandle {
 
     /// Wait for the VAD OS thread to drain and exit cleanly after `audio -> vad` closes.
     pub fn join(self) -> Result<(), VadError> {
-        self.join.join().expect("em-vad thread panicked")
+        self.join.join().expect("st-mic-vad thread panicked")
     }
 }
 
@@ -998,7 +998,7 @@ mod tests {
                 self.y2_b = self.y1_b;
                 self.y1_b = y_b;
 
-                let voice = 0.45 * glottal + 2.2 * y_a + 1.4 * y_b;
+                let audio = 0.45 * glottal + 2.2 * y_a + 1.4 * y_b;
                 let env = if pos_in_syll < 0.06 {
                     0.4 + 10.0 * pos_in_syll
                 } else if pos_in_syll > 0.88 {
@@ -1006,7 +1006,7 @@ mod tests {
                 } else {
                     1.0
                 };
-                *slot = (amplitude * env * voice).clamp(-0.98, 0.98);
+                *slot = (amplitude * env * audio).clamp(-0.98, 0.98);
             }
 
             out
@@ -1551,7 +1551,7 @@ mod tests {
             assert!(ev_open.iter().any(|e| matches!(e, VadEvent::SpeechStart { .. })));
         }
 
-        // Also verify strong near-end voice (real Silero p > 0.85) STILL triggers even when far_active && !aec_converged!
+        // Also verify strong near-end audio (real Silero p > 0.85) STILL triggers even when far_active && !aec_converged!
         let (mut eng_strong, _) = make_engine(DEFAULT_MAX_UTTERANCE_MS);
         let mut ev_strong = Vec::new();
         let speech = real_speech_22s_frames();
@@ -1583,7 +1583,7 @@ mod tests {
                 event_tx,
                 max_cap,
             )
-            .expect("spawn em-vad thread");
+            .expect("spawn st-mic-vad thread");
 
             // Feed 400 ms (40 frames of 160 samples) of voiced speech via 10 ms CleanAudioFrame
             let mut host_ns = 1_000_000_000u64;
@@ -1638,7 +1638,7 @@ mod tests {
                 event_tx,
                 max_cap,
             )
-            .expect("spawn em-vad thread");
+            .expect("spawn st-mic-vad thread");
 
             // 10 frames voiced (5120 samples) + 10 frames silence (5120 samples) = 10240 samples = 64 * 160!
             let mut stream = Vec::new();
@@ -1724,14 +1724,14 @@ mod tests {
         );
 
         // Part B: Full D1 (`audio`) -> bounded sync_channel -> D2 (`vad`) OS threads + cascade stop!
-        let (ingress, consumers) = crate::meeting::audio::create_audio_bridge();
-        let audio_cfg = crate::meeting::audio::AudioConfig::default();
+        let (ingress, consumers) = crate::mic::audio::create_audio_bridge();
+        let audio_cfg = crate::mic::audio::AudioConfig::default();
         let (clean_tx, clean_rx) = std_mpsc::sync_channel(audio_cfg.clean_channel_capacity);
         let (vad_tx, mut vad_rx) = tokio::sync::mpsc::channel(256);
         let max_cap = Arc::new(AtomicU64::new(DEFAULT_MAX_UTTERANCE_MS));
 
         ingress.update_latencies(15_000_000, 10_000_000, 16_000, 48_000, 1);
-        let dsp = crate::meeting::audio::DspThreadHandle::spawn(consumers, clean_tx, audio_cfg)
+        let dsp = crate::mic::audio::DspThreadHandle::spawn(consumers, clean_tx, audio_cfg)
             .expect("spawn D1 DSP thread");
         let vad = VadThreadHandle::spawn_with_model(
             shared_model().clone(),
@@ -2528,7 +2528,7 @@ mod tests {
 
             // Now real silence resumes (real ONNX): Hangover fires cleanly once silence_frames hits 20,
             // trimming ONLY verified consecutive trailing silence beyond keep_tail_frames (preserving
-            // full 6-frame = 192 ms silence margin after intermediate voice frames), and immediate
+            // full 6-frame = 192 ms silence margin after intermediate audio frames), and immediate
             // resumption gets valid Pre-roll with zero overlap!
             let mut ended = false;
             for _ in 0..30 {
@@ -2617,12 +2617,12 @@ mod tests {
         }
 
         // Subcase C: Deep MaybeSilence (12 silent frames) followed by 10 intermediate echo_guard
-        // weak-voice frames MUST NEVER trim any weak-voice frame on either SessionStop or Hangover!
+        // weak-audio frames MUST NEVER trim any weak-audio frame on either SessionStop or Hangover!
         {
             let voiced = voiced_frame(0, 0.25);
             let sil = silence_frame();
 
-            // C1: SessionStop immediately after intermediate weak-voice frames trims 0 samples.
+            // C1: SessionStop immediately after intermediate weak-audio frames trims 0 samples.
             let (mut eng_stop, _) = make_engine(DEFAULT_MAX_UTTERANCE_MS);
             let mut ev_stop = Vec::new();
             for _ in 0..5 {
@@ -2639,11 +2639,11 @@ mod tests {
             assert_eq!(segs_stop.len(), 1);
             assert_eq!(
                 segs_stop[0].trim_tail_samples, 0,
-                "SessionStop right after echo_guard intermediate weak voice must trim 0 voice frames"
+                "SessionStop right after echo_guard intermediate weak audio must trim 0 audio frames"
             );
 
-            // C2: Hangover after 12 prior silence + 10 intermediate voice + 8 trailing silence
-            // trims ONLY (8 - 6) = 2 trailing silence frames, preserving 100% of weak voice + 6-frame tail!
+            // C2: Hangover after 12 prior silence + 10 intermediate audio + 8 trailing silence
+            // trims ONLY (8 - 6) = 2 trailing silence frames, preserving 100% of weak audio + 6-frame tail!
             let (mut eng_hang, _) = make_engine(DEFAULT_MAX_UTTERANCE_MS);
             let mut ev_hang = Vec::new();
             for _ in 0..5 {

@@ -1,4 +1,4 @@
-# Emacs Speech External Assets & Release SHA-256 Manifest
+# Stenel External Assets & Release SHA-256 Manifest
 #
 # Format (whitespace-separated, '#' lines are comments):
 #   <sha256>  <asset_id>  <rel_path>  <primary_url>  <fallback_url>
@@ -9,12 +9,12 @@
 # - `silero_vad` is pinned to the immutable `assets-v1` release tag so Helper SemVer
 #   upgrades never break model downloads.
 # - `helper_release_v0.1.0` records the verified 64-hex SHA-256 digest from
-#   `dist.noindex/emacs-speech-helper-v0.1.0-arm64-macos.tar.gz.sha256`.
+#   `dist.noindex/stenel-helper-v0.1.0-arm64-macos.tar.gz.sha256`.
 
 # --- Shared Silero VAD 16 kHz ONNX (1,250,932 B) ---
-59892301a48e373121ff29ef512598b4e5ff7ebba1a461e05d490fb3c21b354b  silero_vad  silero_vad_16k.onnx  https://github.com/Dragonshock/emacs-speech/releases/download/assets-v1/silero_vad_16k.onnx  -
+59892301a48e373121ff29ef512598b4e5ff7ebba1a461e05d490fb3c21b354b  silero_vad  silero_vad_16k.onnx  https://github.com/Dragonshock/stenel/releases/download/assets-v1/silero_vad_16k.onnx  -
 
-# --- Voice Mode GTCRN Speech Enhancement Sidechain ONNX (535,638 B) ---
+# --- Audio Tap (stenel-audio / stenel-app) GTCRN Speech Enhancement Sidechain ONNX (535,638 B) ---
 e77603ac0c23dac3227dd2d7135b3a585cbee2679048aecfa886657d3ae1b534  gtcrn  gtcrn_simple.onnx  https://github.com/k2-fsa/sherpa-onnx/releases/download/speech-enhancement-models/gtcrn_simple.onnx  -
 
 # --- Shared Streaming Paraformer Trilingual INT8 (zh / yue / en, ~227.5 MiB) ---
@@ -27,4 +27,4 @@ e77603ac0c23dac3227dd2d7135b3a585cbee2679048aecfa886657d3ae1b534  gtcrn  gtcrn_s
 1f738de63a206328253ff471edda96b011fa1bd6f2a028f82967a7761abc2edd  sherpa_header  vendor/sherpa-onnx/include/sherpa-onnx/c-api/c-api.h  https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/v2.0.3/sherpa-onnx/c-api/c-api.h  -
 
 # --- GitHub Release Prebuilt Helper Archive (v0.1.0 arm64 macOS) ---
-a78d0b24f74808f0468e5d7a99aaeb477c57368f15bf6db3cd686335b9ae6a11  helper_release_v0.1.0  emacs-speech-helper-v0.1.0-arm64-macos.tar.gz  https://github.com/Dragonshock/emacs-speech/releases/download/v0.1.0/emacs-speech-helper-v0.1.0-arm64-macos.tar.gz  -
+e75a18b6996dd0a2ef94747f9dc58cc6a926ab647a4ee56bd2244d8095bdeadc  helper_release_v0.1.0  stenel-helper-v0.1.0-arm64-macos.tar.gz  https://github.com/Dragonshock/stenel/releases/download/v0.1.0/stenel-helper-v0.1.0-arm64-macos.tar.gz  -

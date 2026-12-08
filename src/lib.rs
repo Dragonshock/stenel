@@ -1,17 +1,17 @@
-//! Unified Rust `staticlib` + `rlib` core engine for `EmacsSpeechHelper.app`.
+//! Unified Rust `staticlib` + `rlib` core engine for `StenelHelper.app`.
 //!
-//! Exports the 12-symbol C ABI declared in `include/emacs_speech_core.h` (`es_*` / `ES_*`)
-//! and orchestrates both zero-regression pipelines under one shared short-path UDS (`es-v1/s.sock`),
+//! Exports the 12-symbol C ABI declared in `include/stenel_core.h` (`stenel_*` / `STENEL_*`)
+//! and orchestrates both zero-regression pipelines under one shared short-path UDS (`st-v1/s.sock`),
 //! one shared `SileroModelCache`, one shared `LocalAsrManager` (Paraformer INT8), one shared
 //! `credentials` resolver with graceful offline degradation, and one single-loop 60 s warm-residency
 //! / UDS EOF lifecycle state machine.
 
+pub mod audio;
 pub mod credentials;
 pub mod ipc;
 pub mod local_asr;
-pub mod meeting;
+pub mod mic;
 pub mod silero;
-pub mod voice;
 
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
@@ -35,60 +35,60 @@ use crate::ipc::{
     TapState, TccMicState, TccTapState, error_code, parse_audio_processes,
 };
 use crate::local_asr::{LocalAsrConfig, LocalAsrError, LocalAsrManager};
-use crate::meeting::{
-    DEFAULT_STAGE1_DRAIN_TIMEOUT as MEETING_STAGE1_TIMEOUT,
-    DEFAULT_STAGE2_DRAIN_TIMEOUT as MEETING_STAGE2_TIMEOUT, MeetingDrainingSession,
-    MeetingInternalNotice, MeetingRunningSession, MeetingStartParams, start_meeting_session,
+use crate::mic::{
+    DEFAULT_STAGE1_DRAIN_TIMEOUT as MIC_STAGE1_TIMEOUT,
+    DEFAULT_STAGE2_DRAIN_TIMEOUT as MIC_STAGE2_TIMEOUT, MicDrainingSession,
+    MicInternalNotice, MicRunningSession, MicStartParams, start_mic_session,
 };
 use crate::silero::SileroModelCache;
-use crate::voice::{
-    STAGE1_DRAIN_TIMEOUT as VOICE_STAGE1_TIMEOUT, STAGE2_DRAIN_TIMEOUT as VOICE_STAGE2_TIMEOUT,
-    VoiceActiveSession, VoiceDrainInboundDecision, VoiceDrainOutcome, VoiceStartParams,
-    format_target_desc, start_voice_session,
+use crate::audio::{
+    STAGE1_DRAIN_TIMEOUT as AUDIO_STAGE1_TIMEOUT, STAGE2_DRAIN_TIMEOUT as AUDIO_STAGE2_TIMEOUT,
+    AudioActiveSession, AudioDrainInboundDecision, AudioDrainOutcome, AudioStartParams,
+    format_target_desc, start_audio_session,
 };
 
 // ============================================================================
-// C ABI Constants (`include/emacs_speech_core.h`)
+// C ABI Constants (`include/stenel_core.h`)
 // ============================================================================
 
-pub const ES_OK: c_int = 0;
-pub const ES_ERR_INVALID_ARG: c_int = -1;
-pub const ES_ERR_ALREADY_STARTED: c_int = -2;
-pub const ES_ERR_LOCK_HELD: c_int = -3;
-pub const ES_ERR_IPC_BIND: c_int = -4;
+pub const STENEL_OK: c_int = 0;
+pub const STENEL_ERR_INVALID_ARG: c_int = -1;
+pub const STENEL_ERR_ALREADY_STARTED: c_int = -2;
+pub const STENEL_ERR_LOCK_HELD: c_int = -3;
+pub const STENEL_ERR_IPC_BIND: c_int = -4;
 
-pub const ES_TCC_MIC_UNKNOWN: c_int = 0;
-pub const ES_TCC_MIC_GRANTED: c_int = 1;
-pub const ES_TCC_MIC_DENIED: c_int = 2;
+pub const STENEL_TCC_MIC_UNKNOWN: c_int = 0;
+pub const STENEL_TCC_MIC_GRANTED: c_int = 1;
+pub const STENEL_TCC_MIC_DENIED: c_int = 2;
 
-pub const ES_TARGET_GLOBAL_EXCLUDE_SELF: u32 = 0;
-pub const ES_TARGET_BUNDLE_IDS: u32 = 1;
-pub const ES_TARGET_PIDS: u32 = 2;
+pub const STENEL_TARGET_GLOBAL_EXCLUDE_SELF: u32 = 0;
+pub const STENEL_TARGET_BUNDLE_IDS: u32 = 1;
+pub const STENEL_TARGET_PIDS: u32 = 2;
 
-pub const ES_STREAM_EVENT_UNKNOWN: u32 = 0;
-pub const ES_STREAM_EVENT_TOPOLOGY_REBUILD: u32 = 1;
-pub const ES_STREAM_EVENT_PAUSED: u32 = 2;
-pub const ES_STREAM_EVENT_RESUMED: u32 = 3;
-pub const ES_STREAM_EVENT_SEEK: u32 = 4;
-pub const ES_STREAM_EVENT_TARGETS_UPDATED: u32 = 5;
+pub const STENEL_STREAM_EVENT_UNKNOWN: u32 = 0;
+pub const STENEL_STREAM_EVENT_TOPOLOGY_REBUILD: u32 = 1;
+pub const STENEL_STREAM_EVENT_PAUSED: u32 = 2;
+pub const STENEL_STREAM_EVENT_RESUMED: u32 = 3;
+pub const STENEL_STREAM_EVENT_SEEK: u32 = 4;
+pub const STENEL_STREAM_EVENT_TARGETS_UPDATED: u32 = 5;
 
-pub const ES_EXIT_REASON_IDLE_TIMEOUT: u32 = 0;
-pub const ES_EXIT_REASON_CLIENT_EOF: u32 = 1;
-pub const ES_EXIT_REASON_SHUTDOWN_CMD: u32 = 2;
-pub const ES_EXIT_REASON_FATAL_INTERNAL: u32 = 3;
+pub const STENEL_EXIT_REASON_IDLE_TIMEOUT: u32 = 0;
+pub const STENEL_EXIT_REASON_CLIENT_EOF: u32 = 1;
+pub const STENEL_EXIT_REASON_SHUTDOWN_CMD: u32 = 2;
+pub const STENEL_EXIT_REASON_FATAL_INTERNAL: u32 = 3;
 
 /// Optional environment override for UDS socket directory (used by integration tests).
-pub const ES_IPC_SOCKET_DIR_ENV: &str = "ES_IPC_SOCKET_DIR";
+pub const STENEL_IPC_SOCKET_DIR_ENV: &str = "STENEL_IPC_SOCKET_DIR";
 
 /// Environment override for the 60 s idle auto-exit timeout (seconds; supports float e.g. `0.5`).
-pub const EMACS_SPEECH_IDLE_EXIT_SECS_ENV: &str = "EMACS_SPEECH_IDLE_EXIT_SECS";
+pub const STENEL_IDLE_EXIT_SECS_ENV: &str = "STENEL_IDLE_EXIT_SECS";
 
 /// Default warm-residency idle auto-exit window (60 s).
 pub const DEFAULT_IDLE_EXIT_SECS: u64 = 60;
 
-/// Resolve the idle exit timeout from `EMACS_SPEECH_IDLE_EXIT_SECS` or default 60 s.
+/// Resolve the idle exit timeout from `STENEL_IDLE_EXIT_SECS` or default 60 s.
 pub fn resolve_idle_exit_timeout() -> Duration {
-    if let Ok(raw) = std::env::var(EMACS_SPEECH_IDLE_EXIT_SECS_ENV)
+    if let Ok(raw) = std::env::var(STENEL_IDLE_EXIT_SECS_ENV)
         && let Ok(secs) = raw.trim().parse::<f64>()
         && secs.is_finite()
         && secs > 0.0
@@ -113,29 +113,29 @@ fn log_line(log_path: Option<&Path>, msg: &str) {
     if let Some(path) = log_path
         && let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path)
     {
-        let _ = writeln!(file, "[emacs-speech-core] {msg}");
+        let _ = writeln!(file, "[StenelHelper] {msg}");
         return;
     }
-    eprintln!("[emacs-speech-core] {msg}");
+    eprintln!("[StenelHelper] {msg}");
 }
 
 // ============================================================================
 // C ABI Callback Struct & Control Bridge Abstraction
 // ============================================================================
 
-/// Swift-provided lifecycle & capture callbacks matching `EsAudioControlCallbacks`.
+/// Swift-provided lifecycle & capture callbacks matching `StenelAudioControlCallbacks`.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-pub struct EsAudioControlCallbacks {
-    pub start_meeting_capture: Option<unsafe extern "C" fn(swift_ctx: *mut c_void)>,
-    pub start_voice_capture: Option<
+pub struct StenelAudioControlCallbacks {
+    pub start_mic_capture: Option<unsafe extern "C" fn(swift_ctx: *mut c_void)>,
+    pub start_audio_capture: Option<
         unsafe extern "C" fn(
             swift_ctx: *mut c_void,
             target_mode: u32,
             target_filter_utf8: *const c_char,
         ),
     >,
-    pub update_voice_targets: Option<
+    pub update_audio_targets: Option<
         unsafe extern "C" fn(
             swift_ctx: *mut c_void,
             target_mode: u32,
@@ -148,17 +148,17 @@ pub struct EsAudioControlCallbacks {
 }
 
 /// Non-blocking control callbacks invoked by Rust to steer Swift Core Audio bridges & process exit.
-pub trait SpeechControlBridge: Send + Sync {
-    fn start_meeting_capture(&self);
-    fn start_voice_capture(&self, target: &CaptureTarget);
-    fn update_voice_targets(&self, target: &CaptureTarget);
+pub trait StenelControlBridge: Send + Sync {
+    fn start_mic_capture(&self);
+    fn start_audio_capture(&self, target: &CaptureTarget);
+    fn update_audio_targets(&self, target: &CaptureTarget);
     fn stop_capture(&self);
     fn list_audio_processes(&self);
     fn request_process_exit(&self, reason_code: u32);
 }
 
 struct SwiftControlBridge {
-    cbs: EsAudioControlCallbacks,
+    cbs: StenelAudioControlCallbacks,
     swift_ctx: usize,
     enabled: Arc<AtomicBool>,
     exit_sent: AtomicBool,
@@ -166,7 +166,7 @@ struct SwiftControlBridge {
 
 impl SwiftControlBridge {
     fn new(
-        cbs: EsAudioControlCallbacks,
+        cbs: StenelAudioControlCallbacks,
         swift_ctx: *mut c_void,
         enabled: Arc<AtomicBool>,
     ) -> Self {
@@ -179,21 +179,21 @@ impl SwiftControlBridge {
     }
 }
 
-impl SpeechControlBridge for SwiftControlBridge {
-    fn start_meeting_capture(&self) {
+impl StenelControlBridge for SwiftControlBridge {
+    fn start_mic_capture(&self) {
         if !self.enabled.load(Ordering::Acquire) {
             return;
         }
-        if let Some(cb) = self.cbs.start_meeting_capture {
+        if let Some(cb) = self.cbs.start_mic_capture {
             unsafe { cb(self.swift_ctx as *mut c_void) };
         }
     }
 
-    fn start_voice_capture(&self, target: &CaptureTarget) {
+    fn start_audio_capture(&self, target: &CaptureTarget) {
         if !self.enabled.load(Ordering::Acquire) {
             return;
         }
-        let Some(cb) = self.cbs.start_voice_capture else {
+        let Some(cb) = self.cbs.start_audio_capture else {
             return;
         };
         let (mode, filter_json) = target.to_c_abi_args();
@@ -202,11 +202,11 @@ impl SpeechControlBridge for SwiftControlBridge {
         unsafe { cb(self.swift_ctx as *mut c_void, mode, ptr) };
     }
 
-    fn update_voice_targets(&self, target: &CaptureTarget) {
+    fn update_audio_targets(&self, target: &CaptureTarget) {
         if !self.enabled.load(Ordering::Acquire) {
             return;
         }
-        let Some(cb) = self.cbs.update_voice_targets else {
+        let Some(cb) = self.cbs.update_audio_targets else {
             return;
         };
         let (mode, filter_json) = target.to_c_abi_args();
@@ -250,10 +250,10 @@ impl SpeechControlBridge for SwiftControlBridge {
 #[derive(Default)]
 pub struct NoopControlBridge;
 
-impl SpeechControlBridge for NoopControlBridge {
-    fn start_meeting_capture(&self) {}
-    fn start_voice_capture(&self, _target: &CaptureTarget) {}
-    fn update_voice_targets(&self, _target: &CaptureTarget) {}
+impl StenelControlBridge for NoopControlBridge {
+    fn start_mic_capture(&self) {}
+    fn start_audio_capture(&self, _target: &CaptureTarget) {}
+    fn update_audio_targets(&self, _target: &CaptureTarget) {}
     fn stop_capture(&self) {}
     fn list_audio_processes(&self) {}
     fn request_process_exit(&self, _reason_code: u32) {}
@@ -266,8 +266,8 @@ impl SpeechControlBridge for NoopControlBridge {
 /// Owns both mode-isolated lock-free SPSC audio ingress handles so Swift IOProcs push
 /// directly without dynamic dispatch or locks.
 pub struct AudioIngressRouter {
-    pub meeting: Arc<meeting::audio::AudioIngress>,
-    pub voice: Arc<voice::audio::AudioIngress>,
+    pub mic: Arc<mic::audio::AudioIngress>,
+    pub audio: Arc<audio::audio::AudioIngress>,
 }
 
 // ============================================================================
@@ -294,9 +294,9 @@ pub struct CoreEngineConfig {
     pub default_models_dir: Option<PathBuf>,
     pub credentials_override: Option<ResolvedCredentials>,
     pub idle_exit_timeout: Option<Duration>,
-    pub meeting_audio_config: meeting::audio::AudioConfig,
-    pub voice_audio_config: voice::audio::AudioConfig,
-    pub voice_vad_config_override: Option<voice::vad::VadConfig>,
+    pub mic_audio_config: mic::audio::AudioConfig,
+    pub audio_audio_config: audio::audio::AudioConfig,
+    pub audio_vad_config_override: Option<audio::vad::VadConfig>,
     pub local_asr_config: Option<LocalAsrConfig>,
     pub stage1_drain_timeout: Duration,
     pub stage2_drain_timeout: Duration,
@@ -317,12 +317,12 @@ impl CoreEngineConfig {
             default_models_dir: None,
             credentials_override: None,
             idle_exit_timeout: None,
-            meeting_audio_config: meeting::audio::AudioConfig::default(),
-            voice_audio_config: voice::audio::AudioConfig::default(),
-            voice_vad_config_override: None,
+            mic_audio_config: mic::audio::AudioConfig::default(),
+            audio_audio_config: audio::audio::AudioConfig::default(),
+            audio_vad_config_override: None,
             local_asr_config: Some(local_cfg),
-            stage1_drain_timeout: MEETING_STAGE1_TIMEOUT.max(VOICE_STAGE1_TIMEOUT),
-            stage2_drain_timeout: MEETING_STAGE2_TIMEOUT.max(VOICE_STAGE2_TIMEOUT),
+            stage1_drain_timeout: MIC_STAGE1_TIMEOUT.max(AUDIO_STAGE1_TIMEOUT),
+            stage2_drain_timeout: MIC_STAGE2_TIMEOUT.max(AUDIO_STAGE2_TIMEOUT),
             ipc_lock_retry_timeout: ipc::DEFAULT_LOCK_RETRY_MAX_WAIT,
         }
     }
@@ -334,8 +334,8 @@ impl CoreEngineConfig {
 
 #[derive(Debug)]
 enum BridgeNotice {
-    VoiceStreamEvent {
-        kind: voice::audio::StreamEventKind,
+    AudioStreamEvent {
+        kind: audio::audio::StreamEventKind,
         generation: u32,
     },
     Tcc {
@@ -353,29 +353,29 @@ enum BridgeNotice {
 
 enum ActiveModeState {
     Idle,
-    MeetingRunning(MeetingRunningSession),
-    MeetingDraining(MeetingDrainingSession),
-    VoiceRunning(VoiceActiveSession),
+    MicRunning(MicRunningSession),
+    MicDraining(MicDrainingSession),
+    AudioRunning(AudioActiveSession),
 }
 
 impl ActiveModeState {
     fn session_state(&self) -> SessionState {
         match self {
             ActiveModeState::Idle => SessionState::Idle,
-            ActiveModeState::MeetingRunning(_) | ActiveModeState::VoiceRunning(_) => {
+            ActiveModeState::MicRunning(_) | ActiveModeState::AudioRunning(_) => {
                 SessionState::Recording
             }
-            ActiveModeState::MeetingDraining(_) => SessionState::Draining,
+            ActiveModeState::MicDraining(_) => SessionState::Draining,
         }
     }
 
     fn active_mode(&self) -> Option<SessionMode> {
         match self {
             ActiveModeState::Idle => None,
-            ActiveModeState::MeetingRunning(_) | ActiveModeState::MeetingDraining(_) => {
-                Some(SessionMode::Meeting)
+            ActiveModeState::MicRunning(_) | ActiveModeState::MicDraining(_) => {
+                Some(SessionMode::Mic)
             }
-            ActiveModeState::VoiceRunning(_) => Some(SessionMode::Voice),
+            ActiveModeState::AudioRunning(_) => Some(SessionMode::Audio),
         }
     }
 
@@ -386,18 +386,18 @@ impl ActiveModeState {
     fn active_session_id(&self) -> Option<&str> {
         match self {
             ActiveModeState::Idle => None,
-            ActiveModeState::MeetingRunning(s) => Some(&s.session_id),
-            ActiveModeState::MeetingDraining(s) => Some(&s.session_id),
-            ActiveModeState::VoiceRunning(s) => Some(&s.session_id),
+            ActiveModeState::MicRunning(s) => Some(&s.session_id),
+            ActiveModeState::MicDraining(s) => Some(&s.session_id),
+            ActiveModeState::AudioRunning(s) => Some(&s.session_id),
         }
     }
 
     fn active_client_id(&self) -> Option<u64> {
         match self {
             ActiveModeState::Idle => None,
-            ActiveModeState::MeetingRunning(s) => Some(s.client_id),
-            ActiveModeState::MeetingDraining(s) => Some(s.client_id),
-            ActiveModeState::VoiceRunning(s) => Some(s.client_id),
+            ActiveModeState::MicRunning(s) => Some(s.client_id),
+            ActiveModeState::MicDraining(s) => Some(s.client_id),
+            ActiveModeState::AudioRunning(s) => Some(s.client_id),
         }
     }
 }
@@ -408,13 +408,13 @@ struct Orchestrator {
     idle_deadline: Option<tokio::time::Instant>,
     exiting: bool,
     ingress: Arc<AudioIngressRouter>,
-    meeting_consumers: Option<meeting::audio::AudioConsumers>,
-    voice_consumers: Option<voice::audio::AudioConsumers>,
+    mic_consumers: Option<mic::audio::AudioConsumers>,
+    audio_consumers: Option<audio::audio::AudioConsumers>,
     silero_cache: Arc<SileroModelCache>,
     local_asr: Option<Arc<LocalAsrManager>>,
-    bridge: Arc<dyn SpeechControlBridge>,
+    bridge: Arc<dyn StenelControlBridge>,
     outbound_tx: mpsc::Sender<ServerEvent>,
-    meeting_internal_tx: mpsc::UnboundedSender<MeetingInternalNotice>,
+    mic_internal_tx: mpsc::UnboundedSender<MicInternalNotice>,
     ipc_shutdown: CancellationToken,
     pending_process_reqs: VecDeque<String>,
     tcc_mic: TccMicState,
@@ -483,9 +483,9 @@ impl Orchestrator {
         self.exiting = true;
         self.idle_deadline = None;
 
-        self.ingress.meeting.set_capturing(false);
-        self.ingress.voice.set_capturing(false);
-        self.ingress.voice.set_target_output_running(false);
+        self.ingress.mic.set_capturing(false);
+        self.ingress.audio.set_capturing(false);
+        self.ingress.audio.set_target_output_running(false);
         self.bridge.stop_capture();
 
         // Abort any still-active session cleanly before dropping models.
@@ -511,17 +511,17 @@ impl Orchestrator {
         let old = std::mem::replace(&mut self.active, ActiveModeState::Idle);
         match old {
             ActiveModeState::Idle => {}
-            ActiveModeState::MeetingRunning(sess) => {
+            ActiveModeState::MicRunning(sess) => {
                 let outcome = sess.abort_immediately().await;
-                self.meeting_consumers = Some(outcome.consumers);
+                self.mic_consumers = Some(outcome.consumers);
             }
-            ActiveModeState::MeetingDraining(sess) => {
+            ActiveModeState::MicDraining(sess) => {
                 sess.session_cancel.cancel();
                 if let Ok(outcome) = sess.drain_handle.await {
-                    self.meeting_consumers = Some(outcome.consumers);
+                    self.mic_consumers = Some(outcome.consumers);
                 }
             }
-            ActiveModeState::VoiceRunning(sess) => {
+            ActiveModeState::AudioRunning(sess) => {
                 let (_dummy_tx, mut dummy_rx) = mpsc::channel(1);
                 let res = sess
                     .stop_and_drain(
@@ -529,11 +529,11 @@ impl Orchestrator {
                         Duration::from_millis(50),
                         Duration::from_millis(50),
                         &mut dummy_rx,
-                        |_| async { VoiceDrainInboundDecision::ForceStop },
+                        |_| async { AudioDrainInboundDecision::ForceStop },
                     )
                     .await;
                 if let Some(c) = res.consumers {
-                    self.voice_consumers = Some(c);
+                    self.audio_consumers = Some(c);
                 }
                 self.last_local_asr_gen = res.last_local_asr_gen;
             }
@@ -544,7 +544,7 @@ impl Orchestrator {
         mut self,
         mut inbound_rx: mpsc::Receiver<IpcInbound>,
         mut bridge_rx: mpsc::UnboundedReceiver<BridgeNotice>,
-        mut meeting_internal_rx: mpsc::UnboundedReceiver<MeetingInternalNotice>,
+        mut mic_internal_rx: mpsc::UnboundedReceiver<MicInternalNotice>,
         shutdown: CancellationToken,
     ) {
         // Arm initial startup grace window so an orphaned helper exits after 60 s even if
@@ -561,9 +561,9 @@ impl Orchestrator {
 
             let has_active_future = matches!(
                 self.active,
-                ActiveModeState::MeetingDraining(_) | ActiveModeState::VoiceRunning(_)
+                ActiveModeState::MicDraining(_) | ActiveModeState::AudioRunning(_)
             );
-            let is_voice_running = matches!(self.active, ActiveModeState::VoiceRunning(_));
+            let is_audio_running = matches!(self.active, ActiveModeState::AudioRunning(_));
             let idle_deadline = if self.active.is_idle() {
                 self.idle_deadline
             } else {
@@ -575,9 +575,9 @@ impl Orchestrator {
                 IdleTimeout,
                 Inbound(Option<IpcInbound>),
                 Bridge(Option<BridgeNotice>),
-                MeetingInternal(Option<MeetingInternalNotice>),
-                MeetingDrainDone(Result<meeting::MeetingDrainOutcome, tokio::task::JoinError>),
-                VoicePipeline(voice::VoicePipelineEvent),
+                MicInternal(Option<MicInternalNotice>),
+                MicDrainDone(Result<mic::MicDrainOutcome, tokio::task::JoinError>),
+                AudioPipeline(audio::AudioPipelineEvent),
                 Tick,
             }
 
@@ -596,21 +596,21 @@ impl Orchestrator {
 
                 notice = bridge_rx.recv() => Event::Bridge(notice),
 
-                m_int = meeting_internal_rx.recv() => Event::MeetingInternal(m_int),
+                m_int = mic_internal_rx.recv() => Event::MicInternal(m_int),
 
                 active_ev = async {
                     match &mut self.active {
-                        ActiveModeState::MeetingDraining(s) => {
-                            Event::MeetingDrainDone((&mut s.drain_handle).await)
+                        ActiveModeState::MicDraining(s) => {
+                            Event::MicDrainDone((&mut s.drain_handle).await)
                         }
-                        ActiveModeState::VoiceRunning(s) => {
-                            Event::VoicePipeline(s.next_pipeline_event().await)
+                        ActiveModeState::AudioRunning(s) => {
+                            Event::AudioPipeline(s.next_pipeline_event().await)
                         }
                         _ => std::future::pending().await,
                     }
                 }, if has_active_future => active_ev,
 
-                _ = tick.tick(), if is_voice_running => Event::Tick,
+                _ = tick.tick(), if is_audio_running => Event::Tick,
             };
 
             match ev {
@@ -619,11 +619,11 @@ impl Orchestrator {
                     break;
                 }
                 Event::IdleTimeout => {
-                    self.trigger_ordered_exit(ES_EXIT_REASON_IDLE_TIMEOUT).await;
+                    self.trigger_ordered_exit(STENEL_EXIT_REASON_IDLE_TIMEOUT).await;
                     break;
                 }
-                Event::MeetingDrainDone(drain_res) => {
-                    self.finish_meeting_drain(drain_res).await;
+                Event::MicDrainDone(drain_res) => {
+                    self.finish_mic_drain(drain_res).await;
                 }
                 Event::Inbound(Some(msg)) => {
                     self.handle_inbound(msg, &mut inbound_rx).await;
@@ -636,22 +636,22 @@ impl Orchestrator {
                     self.handle_bridge_notice(notice, &mut inbound_rx).await;
                 }
                 Event::Bridge(None) => {}
-                Event::MeetingInternal(Some(notice)) => {
-                    self.handle_meeting_internal(notice).await;
+                Event::MicInternal(Some(notice)) => {
+                    self.handle_mic_internal(notice).await;
                 }
-                Event::MeetingInternal(None) => {}
-                Event::VoicePipeline(v_ev) => {
-                    let fatal = if let ActiveModeState::VoiceRunning(ref mut sess) = self.active {
+                Event::MicInternal(None) => {}
+                Event::AudioPipeline(v_ev) => {
+                    let fatal = if let ActiveModeState::AudioRunning(ref mut sess) = self.active {
                         sess.dispatch_pipeline_event(v_ev).await
                     } else {
                         false
                     };
                     if fatal {
-                        self.stop_voice_session(false, &mut inbound_rx).await;
+                        self.stop_audio_session(false, &mut inbound_rx).await;
                     }
                 }
                 Event::Tick => {
-                    if let ActiveModeState::VoiceRunning(ref mut sess) = self.active {
+                    if let ActiveModeState::AudioRunning(ref mut sess) = self.active {
                         sess.handle_periodic_tick().await;
                     }
                 }
@@ -659,21 +659,21 @@ impl Orchestrator {
         }
     }
 
-    async fn finish_meeting_drain(
+    async fn finish_mic_drain(
         &mut self,
-        drain_res: Result<meeting::MeetingDrainOutcome, tokio::task::JoinError>,
+        drain_res: Result<mic::MicDrainOutcome, tokio::task::JoinError>,
     ) {
         let old = std::mem::replace(&mut self.active, ActiveModeState::Idle);
-        let ActiveModeState::MeetingDraining(sess) = old else {
+        let ActiveModeState::MicDraining(sess) = old else {
             return;
         };
 
         match drain_res {
             Ok(outcome) => {
-                self.meeting_consumers = Some(outcome.consumers);
+                self.mic_consumers = Some(outcome.consumers);
                 self.arm_local_asr_idle_unload();
                 if sess.emit_stopped_on_done {
-                    self.send_event(ServerEvent::meeting_status(
+                    self.send_event(ServerEvent::mic_status(
                         outcome.session_id,
                         SessionState::Stopped,
                         false,
@@ -688,7 +688,7 @@ impl Orchestrator {
             Err(err) => {
                 log_line(
                     self.config.log_path.as_deref(),
-                    &format!("meeting drain join error: {err}"),
+                    &format!("mic drain join error: {err}"),
                 );
             }
         }
@@ -733,7 +733,7 @@ impl Orchestrator {
                     self.arm_idle_deadline();
                 } else if reason.is_peer_gone() {
                     // Emacs exited or crashed (EOF/EPIPE): 0 ms stop capture + ordered process exit.
-                    self.trigger_ordered_exit(ES_EXIT_REASON_CLIENT_EOF).await;
+                    self.trigger_ordered_exit(STENEL_EXIT_REASON_CLIENT_EOF).await;
                 }
             }
             IpcInbound::Command { client_id, command } => match command {
@@ -759,14 +759,14 @@ impl Orchestrator {
                         self.config.log_path.as_deref(),
                         &format!("shutdown command received (req_id={req_id}, reason={reason})"),
                     );
-                    self.ingress.meeting.set_capturing(false);
-                    self.ingress.voice.set_capturing(false);
-                    self.ingress.voice.set_target_output_running(false);
+                    self.ingress.mic.set_capturing(false);
+                    self.ingress.audio.set_capturing(false);
+                    self.ingress.audio.set_target_output_running(false);
                     self.bridge.stop_capture();
                     self.abort_active_session_for_exit().await;
                     self.send_event(ServerEvent::ShutdownAck { req_id, ok: true })
                         .await;
-                    self.trigger_ordered_exit(ES_EXIT_REASON_SHUTDOWN_CMD).await;
+                    self.trigger_ordered_exit(STENEL_EXIT_REASON_SHUTDOWN_CMD).await;
                 }
                 ClientCommand::StartSession {
                     session_id,
@@ -789,7 +789,7 @@ impl Orchestrator {
                         .await;
                         return;
                     }
-                    // Strict single-session mutual exclusion across meeting & voice (including draining!).
+                    // Strict single-session mutual exclusion across mic & audio (including draining!).
                     if !self.active.is_idle() {
                         self.send_event(ServerEvent::Error {
                             session_id: Some(session_id),
@@ -854,13 +854,13 @@ impl Orchestrator {
                     });
 
                     match mode {
-                        SessionMode::Meeting => {
-                            let Some(consumers) = self.meeting_consumers.take() else {
+                        SessionMode::Mic => {
+                            let Some(consumers) = self.mic_consumers.take() else {
                                 self.send_event(ServerEvent::Error {
                                     session_id: Some(session_id.clone()),
                                     code: error_code::INTERNAL_ERROR.to_owned(),
                                     fatal: true,
-                                    message: "Meeting AudioConsumers 不可用".to_owned(),
+                                    message: "Mic AudioConsumers 不可用".to_owned(),
                                 })
                                 .await;
                                 self.emit_stopped_for_failed_start(session_id, mode).await;
@@ -869,7 +869,7 @@ impl Orchestrator {
                             };
 
                             self.tcc_tap = TccTapState::Active;
-                            let params = MeetingStartParams {
+                            let params = MicStartParams {
                                 session_id,
                                 client_id,
                                 asr_model: if asr.model.trim().is_empty() {
@@ -884,36 +884,36 @@ impl Orchestrator {
                                 silero_model: (*silero_arc).clone(),
                                 paraformer_dir: assets.paraformer_dir,
                                 local_asr: self.local_asr.clone(),
-                                audio_config: self.config.meeting_audio_config.clone(),
-                                ingress: Arc::clone(&self.ingress.meeting),
+                                audio_config: self.config.mic_audio_config.clone(),
+                                ingress: Arc::clone(&self.ingress.mic),
                                 consumers,
                                 outbound_tx: self.outbound_tx.clone(),
-                                internal_tx: self.meeting_internal_tx.clone(),
+                                internal_tx: self.mic_internal_tx.clone(),
                                 tcc_mic: self.tcc_mic,
                                 tcc_tap: self.tcc_tap,
                             };
 
-                            match start_meeting_session(params).await {
+                            match start_mic_session(params).await {
                                 Ok(running) => {
                                     if let Some(ref mgr) = self.local_asr {
                                         self.last_local_asr_gen = mgr.current_generation();
                                     }
-                                    self.bridge.start_meeting_capture();
-                                    self.active = ActiveModeState::MeetingRunning(running);
+                                    self.bridge.start_mic_capture();
+                                    self.active = ActiveModeState::MicRunning(running);
                                 }
                                 Err(fail) => {
-                                    self.meeting_consumers = Some(fail.consumers);
+                                    self.mic_consumers = Some(fail.consumers);
                                     self.arm_idle_deadline();
                                 }
                             }
                         }
-                        SessionMode::Voice => {
-                            let Some(consumers) = self.voice_consumers.take() else {
+                        SessionMode::Audio => {
+                            let Some(consumers) = self.audio_consumers.take() else {
                                 self.send_event(ServerEvent::Error {
                                     session_id: Some(session_id.clone()),
                                     code: error_code::INTERNAL_ERROR.to_owned(),
                                     fatal: true,
-                                    message: "Voice AudioConsumers 不可用".to_owned(),
+                                    message: "Audio AudioConsumers 不可用".to_owned(),
                                 })
                                 .await;
                                 self.emit_stopped_for_failed_start(session_id, mode).await;
@@ -923,7 +923,7 @@ impl Orchestrator {
 
                             let target =
                                 CaptureTarget::from_mode_and_filter(target_mode, &target_filter);
-                            let params = VoiceStartParams {
+                            let params = AudioStartParams {
                                 session_id,
                                 client_id,
                                 target: target.clone(),
@@ -935,22 +935,22 @@ impl Orchestrator {
                                 gtcrn_model_path: assets.gtcrn,
                                 paraformer_dir: assets.paraformer_dir,
                                 local_asr: self.local_asr.clone(),
-                                audio_config: self.config.voice_audio_config.clone(),
-                                vad_config_override: self.config.voice_vad_config_override.clone(),
-                                ingress: Arc::clone(&self.ingress.voice),
+                                audio_config: self.config.audio_audio_config.clone(),
+                                vad_config_override: self.config.audio_vad_config_override.clone(),
+                                ingress: Arc::clone(&self.ingress.audio),
                                 consumers,
                                 outbound_tx: self.outbound_tx.clone(),
                                 log_path: self.config.log_path.clone(),
                             };
 
-                            match start_voice_session(params).await {
+                            match start_audio_session(params).await {
                                 Ok(running) => {
                                     self.last_local_asr_gen = running.last_local_asr_gen;
-                                    self.bridge.start_voice_capture(&target);
-                                    self.active = ActiveModeState::VoiceRunning(running);
+                                    self.bridge.start_audio_capture(&target);
+                                    self.active = ActiveModeState::AudioRunning(running);
                                 }
                                 Err(fail) => {
-                                    self.voice_consumers = Some(fail.consumers);
+                                    self.audio_consumers = Some(fail.consumers);
                                     self.arm_idle_deadline();
                                 }
                             }
@@ -968,10 +968,10 @@ impl Orchestrator {
                     session_id,
                     entries,
                 } => match &self.active {
-                    ActiveModeState::MeetingRunning(s) if s.session_id == session_id => {
+                    ActiveModeState::MicRunning(s) if s.session_id == session_id => {
                         s.apply_context_snapshot(entries);
                     }
-                    ActiveModeState::MeetingDraining(s) if s.session_id == session_id => {
+                    ActiveModeState::MicDraining(s) if s.session_id == session_id => {
                         s.apply_context_snapshot(entries);
                     }
                     _ => {}
@@ -982,12 +982,12 @@ impl Orchestrator {
                     target_filter,
                 } => {
                     let target = CaptureTarget::from_mode_and_filter(target_mode, &target_filter);
-                    if let ActiveModeState::VoiceRunning(ref mut sess) = self.active
+                    if let ActiveModeState::AudioRunning(ref mut sess) = self.active
                         && sess.session_id == session_id
                         && !sess.draining
                     {
                         sess.target_desc = format_target_desc(&target);
-                        self.bridge.update_voice_targets(&target);
+                        self.bridge.update_audio_targets(&target);
                         let st = sess.status_event(SessionState::Recording);
                         self.send_event(st).await;
                     }
@@ -998,7 +998,7 @@ impl Orchestrator {
 
     async fn emit_stopped_for_failed_start(&mut self, session_id: String, mode: SessionMode) {
         let ev = match mode {
-            SessionMode::Meeting => ServerEvent::meeting_status(
+            SessionMode::Mic => ServerEvent::mic_status(
                 session_id,
                 SessionState::Stopped,
                 false,
@@ -1007,7 +1007,7 @@ impl Orchestrator {
                 CorrectorState::Disabled,
                 false,
             ),
-            SessionMode::Voice => ServerEvent::voice_status(
+            SessionMode::Audio => ServerEvent::audio_status(
                 session_id,
                 SessionState::Stopped,
                 TapState::Idle,
@@ -1052,28 +1052,28 @@ impl Orchestrator {
         }
 
         // 0 ms Hardware Release Invariant: stop capture BEFORE any drain/await!
-        self.ingress.meeting.set_capturing(false);
-        self.ingress.voice.set_capturing(false);
-        self.ingress.voice.set_target_output_running(false);
+        self.ingress.mic.set_capturing(false);
+        self.ingress.audio.set_capturing(false);
+        self.ingress.audio.set_target_output_running(false);
         self.bridge.stop_capture();
 
         match &mut self.active {
             ActiveModeState::Idle => {}
-            ActiveModeState::MeetingDraining(sess) => {
+            ActiveModeState::MicDraining(sess) => {
                 if !drain_corrections {
                     sess.session_cancel.cancel();
                 }
             }
-            ActiveModeState::MeetingRunning(_) => {
+            ActiveModeState::MicRunning(_) => {
                 if drain_corrections {
                     let old = std::mem::replace(&mut self.active, ActiveModeState::Idle);
-                    let ActiveModeState::MeetingRunning(running) = old else {
+                    let ActiveModeState::MicRunning(running) = old else {
                         unreachable!();
                     };
                     let sid = running.session_id.clone();
                     let corr_state = running.corrector_state;
                     let offline = running.offline_local_only;
-                    self.send_event(ServerEvent::meeting_status(
+                    self.send_event(ServerEvent::mic_status(
                         sid,
                         SessionState::Draining,
                         true,
@@ -1088,29 +1088,29 @@ impl Orchestrator {
                         self.config.stage2_drain_timeout,
                         true,
                     );
-                    self.active = ActiveModeState::MeetingDraining(draining);
+                    self.active = ActiveModeState::MicDraining(draining);
                 } else {
                     self.stop_active_session_immediately(true, inbound_rx).await;
                     self.arm_idle_deadline();
                 }
             }
-            ActiveModeState::VoiceRunning(_) => {
-                self.stop_voice_session(drain_corrections, inbound_rx).await;
+            ActiveModeState::AudioRunning(_) => {
+                self.stop_audio_session(drain_corrections, inbound_rx).await;
             }
         }
     }
 
-    async fn stop_voice_session(
+    async fn stop_audio_session(
         &mut self,
         drain_corrections: bool,
         inbound_rx: &mut mpsc::Receiver<IpcInbound>,
     ) {
-        self.ingress.voice.set_capturing(false);
-        self.ingress.voice.set_target_output_running(false);
+        self.ingress.audio.set_capturing(false);
+        self.ingress.audio.set_target_output_running(false);
         self.bridge.stop_capture();
 
         let old = std::mem::replace(&mut self.active, ActiveModeState::Idle);
-        let ActiveModeState::VoiceRunning(sess) = old else {
+        let ActiveModeState::AudioRunning(sess) = old else {
             return;
         };
 
@@ -1132,7 +1132,7 @@ impl Orchestrator {
                     let hv = helper_version.clone();
                     let exe = executable_path.clone();
                     let br = Arc::clone(&bridge);
-                    // Handle EVERY inbound frame during Voice Stage 1/2 drain (ADV-01)!
+                    // Handle EVERY inbound frame during Audio Stage 1/2 drain (ADV-01)!
                     let mut list_req_to_push: Option<String> = None;
                     let decision = match msg {
                         IpcInbound::ClientConnected { .. } => {
@@ -1142,36 +1142,36 @@ impl Orchestrator {
                                 executable_path: exe,
                                 pid: std::process::id(),
                                 state: SessionState::Draining,
-                                active_mode: Some(SessionMode::Voice),
+                                active_mode: Some(SessionMode::Audio),
                             };
-                            (VoiceDrainInboundDecision::Continue, Some(hello))
+                            (AudioDrainInboundDecision::Continue, Some(hello))
                         }
                         IpcInbound::ClientDisconnected { client_id, reason } => {
                             if reason == DisconnectReason::Replaced {
                                 if client_id == active_client_id {
                                     (
-                                        VoiceDrainInboundDecision::AbortWith(
-                                            VoiceDrainOutcome::ReplacedClient,
+                                        AudioDrainInboundDecision::AbortWith(
+                                            AudioDrainOutcome::ReplacedClient,
                                         ),
                                         None,
                                     )
                                 } else {
-                                    (VoiceDrainInboundDecision::Continue, None)
+                                    (AudioDrainInboundDecision::Continue, None)
                                 }
                             } else if reason.is_peer_gone() {
                                 (
-                                    VoiceDrainInboundDecision::AbortWith(
-                                        VoiceDrainOutcome::ClientEof,
+                                    AudioDrainInboundDecision::AbortWith(
+                                        AudioDrainOutcome::ClientEof,
                                     ),
                                     None,
                                 )
                             } else {
-                                (VoiceDrainInboundDecision::Continue, None)
+                                (AudioDrainInboundDecision::Continue, None)
                             }
                         }
                         IpcInbound::Command { command, .. } => match command {
                             ClientCommand::StartSession { session_id, .. } => (
-                                VoiceDrainInboundDecision::Continue,
+                                AudioDrainInboundDecision::Continue,
                                 Some(ServerEvent::Error {
                                     session_id: Some(session_id),
                                     code: error_code::SESSION_CONFLICT.to_owned(),
@@ -1181,7 +1181,7 @@ impl Orchestrator {
                                 }),
                             ),
                             ClientCommand::Hello { req_id, .. } => (
-                                VoiceDrainInboundDecision::Continue,
+                                AudioDrainInboundDecision::Continue,
                                 Some(ServerEvent::HelloAck {
                                     req_id,
                                     protocol_version: PROTOCOL_VERSION,
@@ -1189,24 +1189,24 @@ impl Orchestrator {
                                     executable_path: exe,
                                     pid: std::process::id(),
                                     state: SessionState::Draining,
-                                    active_mode: Some(SessionMode::Voice),
+                                    active_mode: Some(SessionMode::Audio),
                                 }),
                             ),
                             ClientCommand::ListAudioProcesses { req_id } => {
                                 list_req_to_push = Some(req_id);
-                                (VoiceDrainInboundDecision::Continue, None)
+                                (AudioDrainInboundDecision::Continue, None)
                             }
                             ClientCommand::Shutdown { req_id, .. } => (
-                                VoiceDrainInboundDecision::AbortWith(
-                                    VoiceDrainOutcome::ShutdownRequested,
+                                AudioDrainInboundDecision::AbortWith(
+                                    AudioDrainOutcome::ShutdownRequested,
                                 ),
                                 Some(ServerEvent::ShutdownAck { req_id, ok: true }),
                             ),
                             ClientCommand::StopSession {
                                 drain_corrections: false,
                                 ..
-                            } => (VoiceDrainInboundDecision::ForceStop, None),
-                            _ => (VoiceDrainInboundDecision::Continue, None),
+                            } => (AudioDrainInboundDecision::ForceStop, None),
+                            _ => (AudioDrainInboundDecision::Continue, None),
                         },
                     };
                     if let Some(req_id) = list_req_to_push {
@@ -1227,20 +1227,20 @@ impl Orchestrator {
             .await;
 
         if let Some(c) = res.consumers {
-            self.voice_consumers = Some(c);
+            self.audio_consumers = Some(c);
         }
         self.last_local_asr_gen = res.last_local_asr_gen;
         self.arm_local_asr_idle_unload();
 
         match res.outcome {
-            VoiceDrainOutcome::Completed | VoiceDrainOutcome::ReplacedClient => {
+            AudioDrainOutcome::Completed | AudioDrainOutcome::ReplacedClient => {
                 self.arm_idle_deadline();
             }
-            VoiceDrainOutcome::ClientEof => {
-                self.trigger_ordered_exit(ES_EXIT_REASON_CLIENT_EOF).await;
+            AudioDrainOutcome::ClientEof => {
+                self.trigger_ordered_exit(STENEL_EXIT_REASON_CLIENT_EOF).await;
             }
-            VoiceDrainOutcome::ShutdownRequested => {
-                self.trigger_ordered_exit(ES_EXIT_REASON_SHUTDOWN_CMD).await;
+            AudioDrainOutcome::ShutdownRequested => {
+                self.trigger_ordered_exit(STENEL_EXIT_REASON_SHUTDOWN_CMD).await;
             }
         }
     }
@@ -1250,23 +1250,23 @@ impl Orchestrator {
         emit_stopped: bool,
         inbound_rx: &mut mpsc::Receiver<IpcInbound>,
     ) {
-        self.ingress.meeting.set_capturing(false);
-        self.ingress.voice.set_capturing(false);
-        self.ingress.voice.set_target_output_running(false);
+        self.ingress.mic.set_capturing(false);
+        self.ingress.audio.set_capturing(false);
+        self.ingress.audio.set_target_output_running(false);
         self.bridge.stop_capture();
 
         let old = std::mem::replace(&mut self.active, ActiveModeState::Idle);
         match old {
             ActiveModeState::Idle => {}
-            ActiveModeState::MeetingRunning(sess) => {
+            ActiveModeState::MicRunning(sess) => {
                 let sid = sess.session_id.clone();
                 let corr_state = sess.corrector_state;
                 let offline = sess.offline_local_only;
                 let outcome = sess.abort_immediately().await;
-                self.meeting_consumers = Some(outcome.consumers);
+                self.mic_consumers = Some(outcome.consumers);
                 self.arm_local_asr_idle_unload();
                 if emit_stopped {
-                    self.send_event(ServerEvent::meeting_status(
+                    self.send_event(ServerEvent::mic_status(
                         sid,
                         SessionState::Stopped,
                         false,
@@ -1278,17 +1278,17 @@ impl Orchestrator {
                     .await;
                 }
             }
-            ActiveModeState::MeetingDraining(sess) => {
+            ActiveModeState::MicDraining(sess) => {
                 let sid = sess.session_id.clone();
                 let corr_state = sess.corrector_state;
                 let offline = sess.offline_local_only;
                 sess.session_cancel.cancel();
                 if let Ok(outcome) = sess.drain_handle.await {
-                    self.meeting_consumers = Some(outcome.consumers);
+                    self.mic_consumers = Some(outcome.consumers);
                 }
                 self.arm_local_asr_idle_unload();
                 if emit_stopped {
-                    self.send_event(ServerEvent::meeting_status(
+                    self.send_event(ServerEvent::mic_status(
                         sid,
                         SessionState::Stopped,
                         false,
@@ -1300,16 +1300,16 @@ impl Orchestrator {
                     .await;
                 }
             }
-            ActiveModeState::VoiceRunning(sess) => {
-                self.active = ActiveModeState::VoiceRunning(sess);
-                self.stop_voice_session(false, inbound_rx).await;
+            ActiveModeState::AudioRunning(sess) => {
+                self.active = ActiveModeState::AudioRunning(sess);
+                self.stop_audio_session(false, inbound_rx).await;
             }
         }
     }
 
-    async fn handle_meeting_internal(&mut self, notice: MeetingInternalNotice) {
+    async fn handle_mic_internal(&mut self, notice: MicInternalNotice) {
         match notice {
-            MeetingInternalNotice::AsrFatal { session_id } => {
+            MicInternalNotice::AsrFatal { session_id } => {
                 if self.active.active_session_id() == Some(session_id.as_str()) {
                     let (_dummy_tx, mut dummy_rx) = mpsc::channel(1);
                     self.stop_active_session_immediately(true, &mut dummy_rx)
@@ -1317,16 +1317,16 @@ impl Orchestrator {
                     self.arm_idle_deadline();
                 }
             }
-            MeetingInternalNotice::CorrectorHealth { session_id, health } => {
+            MicInternalNotice::CorrectorHealth { session_id, health } => {
                 let mapped = match health {
-                    meeting::corrector::CorrectorHealth::Ready => CorrectorState::Ready,
-                    meeting::corrector::CorrectorHealth::Degraded => CorrectorState::Degraded,
+                    mic::corrector::CorrectorHealth::Ready => CorrectorState::Ready,
+                    mic::corrector::CorrectorHealth::Degraded => CorrectorState::Degraded,
                 };
                 match &mut self.active {
-                    ActiveModeState::MeetingRunning(s) if s.session_id == session_id => {
+                    ActiveModeState::MicRunning(s) if s.session_id == session_id => {
                         if s.corrector_state != mapped {
                             s.corrector_state = mapped;
-                            let ev = ServerEvent::meeting_status(
+                            let ev = ServerEvent::mic_status(
                                 s.session_id.clone(),
                                 SessionState::Recording,
                                 true,
@@ -1338,10 +1338,10 @@ impl Orchestrator {
                             self.send_event(ev).await;
                         }
                     }
-                    ActiveModeState::MeetingDraining(s) if s.session_id == session_id => {
+                    ActiveModeState::MicDraining(s) if s.session_id == session_id => {
                         if s.corrector_state != mapped {
                             s.corrector_state = mapped;
-                            let ev = ServerEvent::meeting_status(
+                            let ev = ServerEvent::mic_status(
                                 s.session_id.clone(),
                                 SessionState::Draining,
                                 true,
@@ -1374,13 +1374,13 @@ impl Orchestrator {
                     .await;
                 }
             }
-            BridgeNotice::VoiceStreamEvent { kind, generation } => {
+            BridgeNotice::AudioStreamEvent { kind, generation } => {
                 log_line(
                     self.config.log_path.as_deref(),
-                    &format!("voice stream_event kind={kind:?} gen={generation}"),
+                    &format!("audio stream_event kind={kind:?} gen={generation}"),
                 );
-                if let ActiveModeState::VoiceRunning(ref mut sess) = self.active {
-                    sess.handle_stream_event(kind, &self.ingress.voice).await;
+                if let ActiveModeState::AudioRunning(ref mut sess) = self.active {
+                    sess.handle_stream_event(kind, &self.ingress.audio).await;
                 }
             }
             BridgeNotice::Tcc {
@@ -1389,8 +1389,8 @@ impl Orchestrator {
                 reason,
             } => {
                 let mic = match mic_status {
-                    ES_TCC_MIC_GRANTED => TccMicState::Granted,
-                    ES_TCC_MIC_DENIED => TccMicState::Denied,
+                    STENEL_TCC_MIC_GRANTED => TccMicState::Granted,
+                    STENEL_TCC_MIC_DENIED => TccMicState::Denied,
                     _ => TccMicState::Unknown,
                 };
                 let tap = if tap_silent_zero_suspected {
@@ -1403,8 +1403,8 @@ impl Orchestrator {
                 self.tcc_tap = tap;
 
                 match &mut self.active {
-                    ActiveModeState::MeetingRunning(s) if changed => {
-                        let ev = ServerEvent::meeting_status(
+                    ActiveModeState::MicRunning(s) if changed => {
+                        let ev = ServerEvent::mic_status(
                             s.session_id.clone(),
                             SessionState::Recording,
                             true,
@@ -1415,8 +1415,8 @@ impl Orchestrator {
                         );
                         self.send_event(ev).await;
                     }
-                    ActiveModeState::MeetingDraining(s) if changed => {
-                        let ev = ServerEvent::meeting_status(
+                    ActiveModeState::MicDraining(s) if changed => {
+                        let ev = ServerEvent::mic_status(
                             s.session_id.clone(),
                             SessionState::Draining,
                             true,
@@ -1427,7 +1427,7 @@ impl Orchestrator {
                         );
                         self.send_event(ev).await;
                     }
-                    ActiveModeState::VoiceRunning(s) if !s.draining => {
+                    ActiveModeState::AudioRunning(s) if !s.draining => {
                         let sid = s.session_id.clone();
                         let next_tap = if tap_silent_zero_suspected {
                             TapState::SilentZeroSuspected
@@ -1468,13 +1468,13 @@ impl Orchestrator {
                 } else {
                     code
                 };
-                if let ActiveModeState::VoiceRunning(ref mut sess) = self.active
+                if let ActiveModeState::AudioRunning(ref mut sess) = self.active
                     && !sess.draining
                 {
                     let mut changed = false;
                     if norm_code == error_code::TAP_TARGET_EXITED {
                         sess.tap_state = TapState::WaitingForTarget;
-                        self.ingress.voice.set_target_output_running(false);
+                        self.ingress.audio.set_target_output_running(false);
                         changed = true;
                     } else if norm_code == error_code::TAP_SILENT_ZERO
                         || norm_code == error_code::TCC_TAP_SILENT_ZERO
@@ -1518,12 +1518,12 @@ struct RunningRuntime {
     ipc_paths: IpcPaths,
 }
 
-/// Unified Rust multi-mode core engine handle (also exposed opaquely as `EsCoreHandle` over C ABI).
+/// Unified Rust multi-mode core engine handle (also exposed opaquely as `StenelCoreHandle` over C ABI).
 pub struct CoreEngine {
     config: CoreEngineConfig,
     ingress: Arc<AudioIngressRouter>,
-    meeting_consumers: Mutex<Option<meeting::audio::AudioConsumers>>,
-    voice_consumers: Mutex<Option<voice::audio::AudioConsumers>>,
+    mic_consumers: Mutex<Option<mic::audio::AudioConsumers>>,
+    audio_consumers: Mutex<Option<audio::audio::AudioConsumers>>,
     silero_cache: Arc<SileroModelCache>,
     local_asr: Option<Arc<LocalAsrManager>>,
     running: Mutex<Option<RunningRuntime>>,
@@ -1532,9 +1532,9 @@ pub struct CoreEngine {
 impl CoreEngine {
     /// Construct a new [`CoreEngine`] without loading any `.onnx` models at startup.
     pub fn new(config: CoreEngineConfig) -> Result<Self, CoreError> {
-        let (m_ingress, m_consumers) = meeting::audio::create_audio_bridge();
+        let (m_ingress, m_consumers) = mic::audio::create_audio_bridge();
         let (v_ingress, v_consumers) =
-            voice::audio::create_audio_bridge(&config.voice_audio_config);
+            audio::audio::create_audio_bridge(&config.audio_audio_config);
         let local_asr = match config.local_asr_config.clone() {
             Some(cfg) => Some(Arc::new(LocalAsrManager::new(cfg)?)),
             None => None,
@@ -1543,11 +1543,11 @@ impl CoreEngine {
         Ok(Self {
             config,
             ingress: Arc::new(AudioIngressRouter {
-                meeting: Arc::new(m_ingress),
-                voice: Arc::new(v_ingress),
+                mic: Arc::new(m_ingress),
+                audio: Arc::new(v_ingress),
             }),
-            meeting_consumers: Mutex::new(Some(m_consumers)),
-            voice_consumers: Mutex::new(Some(v_consumers)),
+            mic_consumers: Mutex::new(Some(m_consumers)),
+            audio_consumers: Mutex::new(Some(v_consumers)),
             silero_cache: Arc::new(SileroModelCache::new()),
             local_asr,
             running: Mutex::new(None),
@@ -1571,7 +1571,7 @@ impl CoreEngine {
     pub fn start_ipc(
         &self,
         ipc_paths: IpcPaths,
-        bridge: Arc<dyn SpeechControlBridge>,
+        bridge: Arc<dyn StenelControlBridge>,
         callbacks_enabled: Arc<AtomicBool>,
     ) -> Result<IpcPaths, CoreError> {
         let mut guard = self.running.lock().unwrap_or_else(|e| e.into_inner());
@@ -1586,7 +1586,7 @@ impl CoreEngine {
         let runtime = RuntimeBuilder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
-            .thread_name("es-tokio")
+            .thread_name("st-tokio")
             .build()?;
 
         let shutdown = CancellationToken::new();
@@ -1595,16 +1595,16 @@ impl CoreEngine {
         let (inbound_tx, inbound_rx) = mpsc::channel::<IpcInbound>(128);
         let (outbound_tx, outbound_rx) = mpsc::channel::<ServerEvent>(256);
         let (bridge_tx, bridge_rx) = mpsc::unbounded_channel::<BridgeNotice>();
-        let (meeting_internal_tx, meeting_internal_rx) =
-            mpsc::unbounded_channel::<MeetingInternalNotice>();
+        let (mic_internal_tx, mic_internal_rx) =
+            mpsc::unbounded_channel::<MicInternalNotice>();
 
-        let meeting_consumers = self
-            .meeting_consumers
+        let mic_consumers = self
+            .mic_consumers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
-        let voice_consumers = self
-            .voice_consumers
+        let audio_consumers = self
+            .audio_consumers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
@@ -1620,13 +1620,13 @@ impl CoreEngine {
             idle_deadline: None,
             exiting: false,
             ingress: Arc::clone(&self.ingress),
-            meeting_consumers,
-            voice_consumers,
+            mic_consumers,
+            audio_consumers,
             silero_cache: Arc::clone(&self.silero_cache),
             local_asr: self.local_asr.clone(),
             bridge,
             outbound_tx,
-            meeting_internal_tx,
+            mic_internal_tx,
             ipc_shutdown: ipc_shutdown.clone(),
             pending_process_reqs: VecDeque::new(),
             tcc_mic: TccMicState::Unknown,
@@ -1638,7 +1638,7 @@ impl CoreEngine {
         let ipc_cancel_clone = ipc_shutdown.clone();
         let ipc_task = runtime.spawn(async move {
             if let Err(err) = server.run(outbound_rx, inbound_tx, ipc_cancel_clone).await {
-                eprintln!("emacs-speech-core: IPC server exited with error: {err}");
+                eprintln!("StenelHelper: IPC server exited with error: {err}");
             }
         });
 
@@ -1646,7 +1646,7 @@ impl CoreEngine {
         let orch_task = runtime.spawn(orchestrator.run(
             inbound_rx,
             bridge_rx,
-            meeting_internal_rx,
+            mic_internal_rx,
             orch_cancel_clone,
         ));
 
@@ -1676,11 +1676,11 @@ impl CoreEngine {
         }
     }
 
-    /// Report voice stream lifecycle event (control queue).
-    pub fn report_voice_stream_event(&self, event_kind: u32, generation: u32) {
-        let kind = voice::audio::StreamEventKind::from(event_kind);
-        self.ingress.voice.report_stream_event(kind, generation);
-        self.send_bridge_notice(BridgeNotice::VoiceStreamEvent { kind, generation });
+    /// Report audio stream lifecycle event (control queue).
+    pub fn report_audio_stream_event(&self, event_kind: u32, generation: u32) {
+        let kind = audio::audio::StreamEventKind::from(event_kind);
+        self.ingress.audio.report_stream_event(kind, generation);
+        self.send_bridge_notice(BridgeNotice::AudioStreamEvent { kind, generation });
     }
 
     /// Report TCC microphone / tap silent-zero diagnostics (control queue).
@@ -1728,9 +1728,9 @@ impl CoreEngine {
             guard.take()
         };
 
-        self.ingress.meeting.set_capturing(false);
-        self.ingress.voice.set_capturing(false);
-        self.ingress.voice.set_target_output_running(false);
+        self.ingress.mic.set_capturing(false);
+        self.ingress.audio.set_capturing(false);
+        self.ingress.audio.set_target_output_running(false);
 
         if let Some(mut rt) = rt_opt {
             rt.callbacks_enabled.store(false, Ordering::Release);
@@ -1768,11 +1768,11 @@ impl Drop for CoreEngine {
 }
 
 // ============================================================================
-// C ABI Exports (`include/emacs_speech_core.h`, Rust 2024 `#[unsafe(no_mangle)]`)
+// C ABI Exports (`include/stenel_core.h`, Rust 2024 `#[unsafe(no_mangle)]`)
 // ============================================================================
 
 /// Opaque C ABI handle wrapping [`CoreEngine`].
-pub struct EsCoreHandle {
+pub struct StenelCoreHandle {
     engine: CoreEngine,
 }
 
@@ -1790,11 +1790,11 @@ unsafe fn c_str_to_optional_string(ptr: *const c_char) -> Option<String> {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn es_core_create(
+pub unsafe extern "C" fn stenel_core_create(
     log_path: *const c_char,
     helper_version: *const c_char,
     executable_path: *const c_char,
-) -> *mut EsCoreHandle {
+) -> *mut StenelCoreHandle {
     let Some(version) = (unsafe { c_str_to_optional_string(helper_version) }) else {
         return std::ptr::null_mut();
     };
@@ -1805,27 +1805,27 @@ pub unsafe extern "C" fn es_core_create(
     cfg.log_path = log_pb;
 
     match CoreEngine::new(cfg) {
-        Ok(engine) => Box::into_raw(Box::new(EsCoreHandle { engine })),
+        Ok(engine) => Box::into_raw(Box::new(StenelCoreHandle { engine })),
         Err(err) => {
-            eprintln!("es_core_create failed: {err}");
+            eprintln!("stenel_core_create failed: {err}");
             std::ptr::null_mut()
         }
     }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn es_core_start_ipc(
-    h: *mut EsCoreHandle,
-    cbs: EsAudioControlCallbacks,
+pub unsafe extern "C" fn stenel_core_start_ipc(
+    h: *mut StenelCoreHandle,
+    cbs: StenelAudioControlCallbacks,
     swift_ctx: *mut c_void,
 ) -> c_int {
     if h.is_null() {
-        return ES_ERR_INVALID_ARG;
+        return STENEL_ERR_INVALID_ARG;
     }
     let handle = unsafe { &*h };
 
     let paths_res = if let Some(dir) =
-        std::env::var_os(ES_IPC_SOCKET_DIR_ENV).filter(|v| !v.is_empty())
+        std::env::var_os(STENEL_IPC_SOCKET_DIR_ENV).filter(|v| !v.is_empty())
     {
         let pb = PathBuf::from(dir);
         if pb.file_name().and_then(|s| s.to_str()) == Some(ipc::IPC_SUBDIR) {
@@ -1842,36 +1842,36 @@ pub unsafe extern "C" fn es_core_start_ipc(
         Err(err) => {
             log_line(
                 handle.engine.config.log_path.as_deref(),
-                &format!("es_core_start_ipc path error: {err}"),
+                &format!("stenel_core_start_ipc path error: {err}"),
             );
-            return ES_ERR_IPC_BIND;
+            return STENEL_ERR_IPC_BIND;
         }
     };
 
     let callbacks_enabled = Arc::new(AtomicBool::new(true));
-    let bridge: Arc<dyn SpeechControlBridge> = Arc::new(SwiftControlBridge::new(
+    let bridge: Arc<dyn StenelControlBridge> = Arc::new(SwiftControlBridge::new(
         cbs,
         swift_ctx,
         Arc::clone(&callbacks_enabled),
     ));
 
     match handle.engine.start_ipc(paths, bridge, callbacks_enabled) {
-        Ok(_) => ES_OK,
-        Err(CoreError::AlreadyStarted) => ES_ERR_ALREADY_STARTED,
-        Err(CoreError::Ipc(IpcError::LockHeld)) => ES_ERR_LOCK_HELD,
+        Ok(_) => STENEL_OK,
+        Err(CoreError::AlreadyStarted) => STENEL_ERR_ALREADY_STARTED,
+        Err(CoreError::Ipc(IpcError::LockHeld)) => STENEL_ERR_LOCK_HELD,
         Err(err) => {
             log_line(
                 handle.engine.config.log_path.as_deref(),
-                &format!("es_core_start_ipc failed: {err}"),
+                &format!("stenel_core_start_ipc failed: {err}"),
             );
-            ES_ERR_IPC_BIND
+            STENEL_ERR_IPC_BIND
         }
     }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn es_audio_push_meeting_near(
-    h: *mut EsCoreHandle,
+pub unsafe extern "C" fn stenel_audio_push_mic_near(
+    h: *mut StenelCoreHandle,
     mono_samples: *const f32,
     frames: u32,
     host_time_ns: u64,
@@ -1884,7 +1884,7 @@ pub unsafe extern "C" fn es_audio_push_meeting_near(
     }
     let handle = unsafe { &*h };
     let slice = unsafe { std::slice::from_raw_parts(mono_samples, frames as usize) };
-    handle.engine.ingress.meeting.push_near(
+    handle.engine.ingress.mic.push_near(
         slice,
         host_time_ns,
         sample_time,
@@ -1894,8 +1894,8 @@ pub unsafe extern "C" fn es_audio_push_meeting_near(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn es_audio_push_meeting_far(
-    h: *mut EsCoreHandle,
+pub unsafe extern "C" fn stenel_audio_push_mic_far(
+    h: *mut StenelCoreHandle,
     left_samples: *const f32,
     right_samples: *const f32,
     frames: u32,
@@ -1915,7 +1915,7 @@ pub unsafe extern "C" fn es_audio_push_meeting_far(
     } else {
         unsafe { std::slice::from_raw_parts(right_samples, n) }
     };
-    handle.engine.ingress.meeting.push_far(
+    handle.engine.ingress.mic.push_far(
         left,
         right,
         host_time_ns,
@@ -1926,8 +1926,8 @@ pub unsafe extern "C" fn es_audio_push_meeting_far(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn es_audio_update_meeting_latencies(
-    h: *mut EsCoreHandle,
+pub unsafe extern "C" fn stenel_audio_update_mic_latencies(
+    h: *mut StenelCoreHandle,
     out_total_ns: u64,
     in_total_ns: u64,
     near_sr: u32,
@@ -1938,7 +1938,7 @@ pub unsafe extern "C" fn es_audio_update_meeting_latencies(
         return;
     }
     let handle = unsafe { &*h };
-    handle.engine.ingress.meeting.update_latencies(
+    handle.engine.ingress.mic.update_latencies(
         out_total_ns,
         in_total_ns,
         near_sr,
@@ -1948,8 +1948,8 @@ pub unsafe extern "C" fn es_audio_update_meeting_latencies(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn es_audio_push_voice_system(
-    h: *mut EsCoreHandle,
+pub unsafe extern "C" fn stenel_audio_push_system_audio(
+    h: *mut StenelCoreHandle,
     left_samples: *const f32,
     right_samples: *const f32,
     frames: u32,
@@ -1969,7 +1969,7 @@ pub unsafe extern "C" fn es_audio_push_voice_system(
     } else {
         Some(unsafe { std::slice::from_raw_parts(right_samples, n) })
     };
-    let _ = handle.engine.ingress.voice.push_system(
+    let _ = handle.engine.ingress.audio.push_system(
         left,
         right,
         host_time_ns,
@@ -1980,8 +1980,8 @@ pub unsafe extern "C" fn es_audio_push_voice_system(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn es_audio_report_voice_stream_event(
-    h: *mut EsCoreHandle,
+pub unsafe extern "C" fn stenel_audio_report_stream_event(
+    h: *mut StenelCoreHandle,
     event_kind: u32,
     generation: u32,
 ) {
@@ -1991,12 +1991,12 @@ pub unsafe extern "C" fn es_audio_report_voice_stream_event(
     let handle = unsafe { &*h };
     handle
         .engine
-        .report_voice_stream_event(event_kind, generation);
+        .report_audio_stream_event(event_kind, generation);
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn es_audio_report_tcc(
-    h: *mut EsCoreHandle,
+pub unsafe extern "C" fn stenel_audio_report_tcc(
+    h: *mut StenelCoreHandle,
     mic_status: c_int,
     tap_silent_zero_suspected: c_int,
     reason_utf8: *const c_char,
@@ -2012,8 +2012,8 @@ pub unsafe extern "C" fn es_audio_report_tcc(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn es_audio_report_processes(
-    h: *mut EsCoreHandle,
+pub unsafe extern "C" fn stenel_audio_report_processes(
+    h: *mut StenelCoreHandle,
     json_utf8: *const c_char,
 ) {
     if h.is_null() || json_utf8.is_null() {
@@ -2025,8 +2025,8 @@ pub unsafe extern "C" fn es_audio_report_processes(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn es_audio_report_error(
-    h: *mut EsCoreHandle,
+pub unsafe extern "C" fn stenel_audio_report_error(
+    h: *mut StenelCoreHandle,
     code: *const c_char,
     fatal: c_int,
     message: *const c_char,
@@ -2041,7 +2041,7 @@ pub unsafe extern "C" fn es_audio_report_error(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn es_core_shutdown(h: *mut EsCoreHandle) {
+pub unsafe extern "C" fn stenel_core_shutdown(h: *mut StenelCoreHandle) {
     if h.is_null() {
         return;
     }
@@ -2050,7 +2050,7 @@ pub unsafe extern "C" fn es_core_shutdown(h: *mut EsCoreHandle) {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn es_core_destroy(h: *mut EsCoreHandle) {
+pub unsafe extern "C" fn stenel_core_destroy(h: *mut StenelCoreHandle) {
     if h.is_null() {
         return;
     }

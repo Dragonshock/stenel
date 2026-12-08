@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build, verify, code-sign, and optionally install or package EmacsSpeechHelper.app.
+# Build, verify, code-sign, and optionally install or package StenelHelper.app.
 #
 # All build and release artifacts are strictly created inside `.noindex` directories
 # (`build.noindex/` and `dist.noindex/`) so Spotlight and Alfred never index transient bundles.
@@ -27,19 +27,19 @@ CODE_ROOT="$(cd "${REPO_ROOT}/.." && pwd)"
 
 DO_INSTALL=0
 DO_TARBALL=0
-INSTALL_DIR="${HOME}/.config/emacs/var/emacs-speech.noindex"
+INSTALL_DIR="${HOME}/.config/emacs/var/stenel.noindex"
 SIGN_ID_ARG=""
-DEPLOY_TARGET_ARG="${EMACS_SPEECH_DEPLOY_TARGET:-14.2}"
+DEPLOY_TARGET_ARG="${STENEL_DEPLOY_TARGET:-14.2}"
 
 usage() {
     cat <<EOF
 Usage: $(basename "$0") [options]
 
 Options:
-  --install                 Atomically install EmacsSpeechHelper.app into ${INSTALL_DIR}
-  --install-dir <dir>       Install directory (implies --install; default: ~/.config/emacs/var/emacs-speech.noindex)
-  --release-tarball         Package dist.noindex/emacs-speech-helper-v<VER>-arm64-macos.tar.gz + .sha256
-  --sign-id <identity>      Code-signing identity or 40-hex SHA-1 (overrides EMACS_SPEECH_CODESIGN_ID)
+  --install                 Atomically install StenelHelper.app into ${INSTALL_DIR}
+  --install-dir <dir>       Install directory (implies --install; default: ~/.config/emacs/var/stenel.noindex)
+  --release-tarball         Package dist.noindex/stenel-helper-v<VER>-arm64-macos.tar.gz + .sha256
+  --sign-id <identity>      Code-signing identity or 40-hex SHA-1 (overrides STENEL_CODESIGN_ID)
   --deploy-target <ver>     macOS deployment target (default: 14.2; 'host' uses current major.0; min 14.2)
   -h, --help                Show this help message
 EOF
@@ -93,7 +93,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ "$(uname -s)" != "Darwin" ]] || [[ "$(uname -m)" != "arm64" ]]; then
-    echo "error: EmacsSpeechHelper build requires macOS Apple Silicon (arm64)" >&2
+    echo "error: StenelHelper build requires macOS Apple Silicon (arm64)" >&2
     exit 1
 fi
 
@@ -144,13 +144,13 @@ detect_codesign_identity() {
         printf '%s\n' "${SIGN_ID_ARG}"
         return 0
     fi
-    if [[ -n "${EMACS_SPEECH_CODESIGN_ID:-}" ]]; then
-        printf '%s\n' "${EMACS_SPEECH_CODESIGN_ID}"
+    if [[ -n "${STENEL_CODESIGN_ID:-}" ]]; then
+        printf '%s\n' "${STENEL_CODESIGN_ID}"
         return 0
     fi
     local sha1
     sha1="$(security find-identity -v -p codesigning 2>/dev/null \
-        | awk '/Emacs Speech Local Sign(er|ing)/ { print $2; exit }' || true)"
+        | awk '/Stenel Local Sign(er|ing)/ { print $2; exit }' || true)"
     if [[ "${sha1}" =~ ^[0-9A-Fa-f]{40}$ ]]; then
         printf '%s\n' "${sha1}"
         return 0
@@ -162,10 +162,10 @@ VERSION="$(resolve_version)"
 DEPLOY_TARGET="$(resolve_deploy_target "${DEPLOY_TARGET_ARG}")"
 SIGN_ID="$(detect_codesign_identity)"
 
-HEADER_PATH="${REPO_ROOT}/include/emacs_speech_core.h"
+HEADER_PATH="${REPO_ROOT}/include/stenel_core.h"
 INFO_PLIST_IN="${REPO_ROOT}/bundle/Info.plist.in"
 MAKE_ICON_PY="${REPO_ROOT}/bundle/make-icon.py"
-RUST_STATICLIB="${REPO_ROOT}/target/release/libemacs_speech_core.a"
+RUST_STATICLIB="${REPO_ROOT}/target/release/libstenel_core.a"
 
 SHERPA_STATIC_LIBS=(
     sherpa-onnx-c-api
@@ -228,11 +228,11 @@ fi
 
 BUILD_DIR="${REPO_ROOT}/build.noindex"
 DIST_DIR="${REPO_ROOT}/dist.noindex"
-APP_DIR="${BUILD_DIR}/EmacsSpeechHelper.app"
+APP_DIR="${BUILD_DIR}/StenelHelper.app"
 CONTENTS_DIR="${APP_DIR}/Contents"
 MACOS_DIR="${CONTENTS_DIR}/MacOS"
 RESOURCES_DIR="${CONTENTS_DIR}/Resources"
-BIN_PATH="${MACOS_DIR}/emacs-speech-helper"
+BIN_PATH="${MACOS_DIR}/stenel-helper"
 
 echo "==> Version: ${VERSION} | Target: arm64-apple-macosx${DEPLOY_TARGET} | Sign: ${SIGN_ID}"
 echo "==> Using sherpa-onnx static libraries from: ${SHERPA_LIB_DIR}"
@@ -320,8 +320,8 @@ if [[ "${DO_INSTALL}" -eq 1 ]]; then
     echo "==> Installing atomically into ${INSTALL_DIR}..."
     mkdir -p "${INSTALL_DIR}"
     STAGE_DIR="${INSTALL_DIR}/.staging-$$.noindex"
-    STAGE_APP="${STAGE_DIR}/EmacsSpeechHelper.app"
-    FINAL_APP="${INSTALL_DIR}/EmacsSpeechHelper.app"
+    STAGE_APP="${STAGE_DIR}/StenelHelper.app"
+    FINAL_APP="${INSTALL_DIR}/StenelHelper.app"
     OLD_MOVED=0
     SWAP_DONE=0
 
@@ -352,7 +352,7 @@ if [[ "${DO_INSTALL}" -eq 1 ]]; then
     rm -rf "${STAGE_DIR}"
     trap - EXIT
 
-    FINAL_APP_REAL="$(cd "${INSTALL_DIR}" && pwd -P)/EmacsSpeechHelper.app"
+    FINAL_APP_REAL="$(cd "${INSTALL_DIR}" && pwd -P)/StenelHelper.app"
     /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "${FINAL_APP_REAL}"
     echo "Installed: ${FINAL_APP_REAL} (VERSION=${VERSION})"
 fi
@@ -368,11 +368,11 @@ if [[ "${DO_TARBALL}" -eq 1 ]]; then
     fi
 
     mkdir -p "${DIST_DIR}"
-    TARBALL_NAME="emacs-speech-helper-v${VERSION}-arm64-macos.tar.gz"
+    TARBALL_NAME="stenel-helper-v${VERSION}-arm64-macos.tar.gz"
     TARBALL_PATH="${DIST_DIR}/${TARBALL_NAME}"
     SHA_PATH="${TARBALL_PATH}.sha256"
 
-    COPYFILE_DISABLE=1 tar -czf "${TARBALL_PATH}" -C "${BUILD_DIR}" EmacsSpeechHelper.app
+    COPYFILE_DISABLE=1 tar -czf "${TARBALL_PATH}" -C "${BUILD_DIR}" StenelHelper.app
     (
         cd "${DIST_DIR}"
         shasum -a 256 "${TARBALL_NAME}" > "${TARBALL_NAME}.sha256"

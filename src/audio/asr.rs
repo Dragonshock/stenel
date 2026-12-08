@@ -1,22 +1,31 @@
-//! D3-Cloud: Direct HTTP/1.1 cloud ASR engine (`ai.ctaigw.cn`) providing both:
-//! - [`CloudAsrRefiner`]: background single-utterance high-precision refinement for hybrid mode.
-//! - [`AsrActor`]: single-actor HTTP micro-slice streaming ASR for cloud-only fallback mode.
+//! D3-Cloud: Direct HTTP/1.1 cloud ASR engine (`ai.ctaigw.cn`, `qwen-audio-3.0-asr-flash`)
+//! providing both:
+//! - [`CloudAsrRefiner`]: background single-utterance high-precision refinement (`Semaphore(3)`)
+//!   with independent foreground sibling (`Semaphore(2)`) sharing one warmed HTTP/1.1 pool.
+//! - [`AsrActor`]: single-actor HTTP micro-slice streaming ASR for cloud-only fallback when the
+//!   local streaming model is unavailable.
 //!
-//! Zero internal module dependencies (never imports `vad`, `audio`, `corrector`, or `ipc`).
-//! Implements:
-//! - Direct HTTP/1.1 client builder (`http1_only`, `tcp_nodelay(true)`, `pool_idle_timeout(15s)`,
-//!   `.no_proxy()` bypassing macOS system proxy unless explicit proxy env vars are set) + lightweight
-//!   `HEAD /` connection warmup consuming response bytes into the Keep-Alive pool.
-//! - Pure in-memory 44-byte RIFF/WAVE + Base64 Data URI encoding (zero disk I/O).
-//! - Single-flight `interim` for fallback mode (`<5s: 600ms`, `5-12s: 1100ms`, `>12s: 1800ms`,
-//!   without extra `last_rtt * 1.5` penalty), gated by `active_buf.seg_seq == next_emit_seq` and
-//!   shared 429 cooldown.
-//! - `SpeechEnd` finalization / single-utterance refinement with `Semaphore(3)`, 15 s total budget
-//!   and up to 2 short-backoff retries on 429/5xx/connection reset, HTTP 413 midpoint lowest-energy
-//!   32 ms valley split + dynamic hard-cap halving (floor 6 s), multi-schema transcript parsing,
-//!   and exact 4xx error classification.
+//! Zero internal module dependencies (never imports `audio`, `vad`, `local_asr`, `corrector`,
+//! or `ipc`).
+//!
+//! Key guarantees:
+//! - Direct HTTP/1.1 client builder (`.http1_only()`, `.tcp_nodelay(true)`, `connect_timeout(5s)`,
+//!   `pool_idle_timeout(15s)`, `.no_proxy()` unless explicit proxy env vars are set for a
+//!   non-loopback host) + `GET /` connection warmup consuming response bytes into Keep-Alive pool.
+//! - Pure in-memory 44-byte RIFF/WAVE + Base64 Data URI encoding (zero disk I/O), explicitly
+//!   omitting `asr_options.language` for automatic Mandarin/Cantonese/English LID.
+//! - Single-attempt timeout cap `12 s` inside a `25 s` total refinement budget with up to 2
+//!   short-backoff retries (`400 ms`, `1000 ms`, or `Retry-After`) so a hung gateway node never
+//!   starves retries.
+//! - HTTP 413 single-level midpoint lowest-energy 32 ms valley bisection and atomic dynamic
+//!   hard-cap halving (`12_000 ms -> 6_000 ms` floor).
+//! - Full multi-schema response parsing (`output.choices`, `output.text`, `output.sentence.text`,
+//!   top-level `text` / `sentence.text`).
+//! - ASR-dedicated 429 cooldown timestamp physically isolated from D4 corrector cooldown.
+//! - Zero subtitle display timestamp fields on wire/event types.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -29,25 +38,46 @@ use thiserror::Error;
 use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
+/// Default cloud ASR model identifier.
+pub const DEFAULT_CLOUD_ASR_MODEL: &str = "qwen-audio-3.0-asr-flash";
+
+/// Default gateway base URL.
+pub const DEFAULT_ASR_BASE_URL: &str = "https://ai.ctaigw.cn";
+
 /// Fixed ASR input sample rate (16 kHz mono s16le).
 pub const ASR_SAMPLE_RATE: u32 = 16_000;
 
 /// Minimum effective sample count for issuing a final ASR POST (100 ms @ 16 kHz).
 pub const MIN_FINAL_SAMPLES: usize = 1_600;
 
-/// Initial utterance hard cap in milliseconds (20 s).
-pub const INITIAL_HARD_CAP_MS: u64 = 20_000;
+/// Initial utterance hard cap in milliseconds for video dialogue (12 s).
+pub const INITIAL_HARD_CAP_MS: u64 = 12_000;
 
 /// Lower floor for dynamic hard cap after HTTP 413 halving (6 s).
 pub const MIN_HARD_CAP_MS: u64 = 6_000;
 
 /// Default ASR 429 rate-limit cooldown when `Retry-After` is absent (4 s).
-/// Isolated to the ASR model/endpoint so D4 corrector 429s never trip cloud ASR refinement.
+/// Isolated to the ASR endpoint so D4 corrector 429s never trip cloud ASR refinement.
 pub const DEFAULT_RATE_LIMIT_COOLDOWN_MS: u64 = 4_000;
 
-/// Maximum per-attempt timeout inside the 15 s final ASR budget (7 s).
-/// Ensures a hung upstream gateway node on attempt 1 still leaves budget for at least 1 retry.
-pub const CLOUD_ASR_SINGLE_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(7);
+/// Total refinement budget per utterance (25 s).
+pub const CLOUD_ASR_FINAL_BUDGET: Duration = Duration::from_secs(25);
+
+/// Maximum per-attempt timeout inside the 25 s final ASR budget (12 s).
+/// Ensures 10-13.5 s long utterances (8.3-11.2 s RTT) succeed on attempt 1 while leaving budget for retry.
+pub const CLOUD_ASR_SINGLE_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(12);
+
+/// Alias for [`CLOUD_ASR_SINGLE_ATTEMPT_TIMEOUT`].
+pub const CLOUD_ASR_PER_ATTEMPT_TIMEOUT: Duration = CLOUD_ASR_SINGLE_ATTEMPT_TIMEOUT;
+
+/// Minimum bounded deep queue capacity for zero-drop background Branch-A PCM refinement jobs.
+pub const CLOUD_ASR_DEEP_QUEUE_CAPACITY: usize = 32;
+
+/// Concurrency cap for background Branch-A cloud ASR refinement (`Semaphore(3)`).
+pub const CLOUD_ASR_MAX_CONCURRENCY: usize = 3;
+
+/// Concurrency cap for foreground Branch-B empty-draft fallback (`Semaphore(2)`).
+pub const BRANCH_B_CLOUD_CONCURRENCY: usize = 2;
 
 /// Short HTTP/1.1 Keep-Alive idle timeout avoiding stale half-open gateway sockets (15 s).
 pub const HTTP_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -55,16 +85,13 @@ pub const HTTP_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Timeout for non-blocking TCP+TLS connection warmup probes (3 s).
 pub const WARMUP_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Concurrency cap for single-utterance cloud ASR requests (`Semaphore(3)`).
-pub const CLOUD_ASR_MAX_CONCURRENCY: usize = 3;
-
 /// 32 ms frame size at 16 kHz used for midpoint lowest-energy valley splitting on HTTP 413.
 const VALLEY_FRAME_SAMPLES: usize = 512;
 
 /// Maximum Unicode scalar values retained in optional system context bias.
-const MAX_CONTEXT_BIAS_CHARS: usize = 300;
+pub const MAX_CONTEXT_BIAS_CHARS: usize = 300;
 
-/// Standardized ASR error code constants (013 §4.1.3).
+/// Standardized ASR error code constants.
 pub const ERR_ASR_AUTH_FAILED: &str = "asr_auth_failed";
 pub const ERR_ASR_MODEL_INVALID: &str = "asr_model_invalid";
 pub const ERR_ASR_DATA_URI_UNSUPPORTED: &str = "asr_data_uri_unsupported";
@@ -79,38 +106,64 @@ pub enum AsrInitError {
     HttpClient(#[from] reqwest::Error),
 }
 
-/// Configuration for an ASR session (no speculative dual-branch protocol switches).
-#[derive(Debug, Clone)]
+/// Configuration for a cloud ASR session (redacts `api_key` in `Debug` output).
+#[derive(Clone, PartialEq, Eq)]
 pub struct AsrSessionConfig {
     pub base_url: String,
     pub api_key: String,
     pub model: String,
 }
 
-/// Decoupled input commands fed from the orchestration layer into the ASR actor.
-#[derive(Debug, Clone)]
+impl fmt::Debug for AsrSessionConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AsrSessionConfig")
+            .field("base_url", &self.base_url)
+            .field("api_key", &"<redacted>")
+            .field("model", &self.model)
+            .finish()
+    }
+}
+
+/// High-level runtime configuration defaults for cloud ASR refinement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AsrConfig {
+    pub base_url: String,
+    pub model: String,
+    pub per_attempt_timeout: Duration,
+    pub queue_capacity: usize,
+}
+
+impl Default for AsrConfig {
+    fn default() -> Self {
+        Self {
+            base_url: DEFAULT_ASR_BASE_URL.to_owned(),
+            model: DEFAULT_CLOUD_ASR_MODEL.to_owned(),
+            per_attempt_timeout: CLOUD_ASR_PER_ATTEMPT_TIMEOUT,
+            queue_capacity: CLOUD_ASR_DEEP_QUEUE_CAPACITY,
+        }
+    }
+}
+
+/// Decoupled input commands fed from orchestration into the cloud-only fallback [`AsrActor`].
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AsrInput {
-    SpeechStart {
-        start_ms: u64,
-    },
+    SpeechStart,
     AudioChunk {
         pcm_s16le: Vec<i16>,
-        ts_ms: u64,
     },
     SpeechEnd {
-        end_ms: u64,
         trim_tail_samples: usize,
         split_tail_samples: usize,
     },
 }
 
-/// Read-only recent finalized context update for optional ASR domain biasing.
+/// Read-only recent high-precision finalized context update for optional ASR domain biasing.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AsrContextUpdate {
     pub recent_texts: Vec<String>,
 }
 
-/// Output events emitted sequentially by the ASR actor.
+/// Output events emitted sequentially by the cloud-only fallback [`AsrActor`] (zero timestamps).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AsrEvent {
     Interim {
@@ -122,8 +175,6 @@ pub enum AsrEvent {
         segment_id: String,
         revision: u32,
         text: String,
-        start_ms: u64,
-        end_ms: u64,
     },
     Error {
         code: String,
@@ -133,7 +184,7 @@ pub enum AsrEvent {
     UpdateHardCapMs(u64),
 }
 
-/// Current Unix epoch time in milliseconds (unit shared across D3/D4/orchestrator 429 cooldown).
+/// Current Unix epoch time in milliseconds (unit used for 429 cooldown timestamps).
 #[inline]
 pub fn now_epoch_ms() -> u64 {
     SystemTime::now()
@@ -166,6 +217,11 @@ pub fn build_asr_endpoint_url(base_url: &str) -> String {
     } else {
         format!("{base}/v1/services/aigc/multimodal-generation/generation")
     }
+}
+
+/// Encode raw audio bytes as standard Base64 in memory without touching disk.
+pub fn encode_audio_base64(bytes: &[u8]) -> String {
+    BASE64_STANDARD.encode(bytes)
 }
 
 /// Encode 16 kHz mono signed 16-bit little-endian PCM into an in-memory standard 44-byte
@@ -263,7 +319,7 @@ impl Default for AsrTimings {
     fn default() -> Self {
         Self {
             interim_timeout: Duration::from_secs(8),
-            final_budget: Duration::from_secs(15),
+            final_budget: CLOUD_ASR_FINAL_BUDGET,
             final_attempt_timeout: CLOUD_ASR_SINGLE_ATTEMPT_TIMEOUT,
             final_retry_backoffs_ms: [400, 1_000],
             default_rate_limit_cooldown_ms: DEFAULT_RATE_LIMIT_COOLDOWN_MS,
@@ -325,7 +381,7 @@ fn resolve_explicit_proxy(base_url: &str) -> Option<String> {
     resolve_explicit_proxy_with(base_url, |k| std::env::var(k).ok())
 }
 
-/// Construct a direct HTTP/1.1 `reqwest::Client` shared across D3-Cloud and D4-Corrector.
+/// Construct a direct HTTP/1.1 [`reqwest::Client`] shared across D3-Cloud and D4-Corrector.
 ///
 /// - Enforces `.http1_only()`, `.tcp_nodelay(true)`, `connect_timeout(5s)`, and
 ///   `pool_idle_timeout(15s)`.
@@ -360,8 +416,8 @@ pub fn build_warmup_url(base_url: &str) -> String {
 /// Warm up an HTTP/1.1 Keep-Alive TCP+TLS connection to `base_url` via a lightweight `GET /`
 /// probe (3 s timeout), explicitly consuming the small response body so `hyper` returns the socket
 /// into `client`'s Keep-Alive pool (`ai.ctaigw.cn` OpenResty stalls `HEAD /`, whereas `GET /`
-/// returns HTTP 401 + `Connection: keep-alive` immediately). Errors and cancellations are silently
-/// ignored so recording is never blocked.
+/// returns immediately with `Connection: keep-alive`). Errors and cancellations are ignored so
+/// session startup is never blocked.
 pub async fn warm_http_connection(
     client: &reqwest::Client,
     base_url: &str,
@@ -401,11 +457,8 @@ pub async fn warm_http_connection(
     }
 }
 
-/// Format a `reqwest::Error` with explicit transport flags and its complete `Error::source()` chain.
-///
-/// `reqwest` 0.13's `Display` flattens timeouts, connection resets, and TLS failures into identical
-/// `"error sending request for url (...)"` messages; walking `source()` and emitting explicit
-/// `timeout`/`connect`/`body`/`decode` flags preserves root-cause observability in `helper.log`.
+/// Format a [`reqwest::Error`] with explicit transport flags and its complete `Error::source()`
+/// chain for root-cause observability in `helper.log`.
 pub fn format_reqwest_error(err: &reqwest::Error) -> String {
     use std::error::Error as _;
 
@@ -587,7 +640,12 @@ impl DashScopeResponse {
             if let Some(txt) = output.sentence.as_ref().and_then(|s| s.text.as_deref()) {
                 return Some(txt.trim().to_owned());
             }
-            return Some(String::new());
+            // Empty `output: {}` with no error code represents silent audio; with an error code
+            // let the caller classify the wrapped HTTP 200 error payload.
+            if self.code.is_none() {
+                return Some(String::new());
+            }
+            return None;
         }
         if let Some(txt) = &self.text {
             return Some(txt.trim().to_owned());
@@ -600,7 +658,8 @@ impl DashScopeResponse {
 }
 
 /// Parse an ASR gateway JSON response body and extract the transcript text if present.
-/// Supports both standard DashScope `output.choices` and `ai.ctaigw.cn` `output.text` / `sentence.text`.
+/// Supports both standard DashScope `output.choices` and `ai.ctaigw.cn` `output.text` /
+/// `output.sentence.text` / top-level `text` / `sentence.text`.
 pub fn parse_asr_transcript(raw_body: &str) -> Result<Option<String>, serde_json::Error> {
     let parsed: DashScopeResponse = serde_json::from_str(raw_body)?;
     Ok(parsed.extract_transcript())
@@ -655,7 +714,9 @@ fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
 
 fn extract_error_fields(body: &str) -> (Option<String>, String, Option<String>) {
     if let Ok(env) = serde_json::from_str::<ErrorEnvelope>(body) {
-        let code = env.code.or_else(|| env.error.as_ref().and_then(|e| e.code.clone()));
+        let code = env
+            .code
+            .or_else(|| env.error.as_ref().and_then(|e| e.code.clone()));
         let msg = env
             .message
             .or_else(|| env.error.as_ref().and_then(|e| e.message.clone()))
@@ -665,7 +726,12 @@ fn extract_error_fields(body: &str) -> (Option<String>, String, Option<String>) 
     (None, truncate_chars(body.trim(), 240), None)
 }
 
-fn format_gateway_error(status: u16, code: Option<&str>, msg: &str, request_id: Option<&str>) -> String {
+fn format_gateway_error(
+    status: u16,
+    code: Option<&str>,
+    msg: &str,
+    request_id: Option<&str>,
+) -> String {
     let mut parts = vec![format!("HTTP {status}")];
     if let Some(c) = code
         && !c.is_empty()
@@ -837,7 +903,7 @@ async fn post_asr_once(
                 let message = format!(
                     "segment_id={seg} attempt={attempt} elapsed_ms={elapsed_ms} {detail}"
                 );
-                eprintln!("emacs-meeting-asr: transport send error ({message})");
+                eprintln!("stenel-audio-asr: transport send error ({message})");
                 return Err(AsrHttpError::Transient { message });
             }
         },
@@ -856,7 +922,7 @@ async fn post_asr_once(
                 let message = format!(
                     "segment_id={seg} attempt={attempt} elapsed_ms={elapsed_ms} {detail}"
                 );
-                eprintln!("emacs-meeting-asr: transport body error ({message})");
+                eprintln!("stenel-audio-asr: transport body error ({message})");
                 return Err(AsrHttpError::Transient { message });
             }
         },
@@ -954,7 +1020,7 @@ async fn post_with_final_retries(
         }
         let remaining = deadline.saturating_duration_since(now);
         // Clamp each single attempt to `final_attempt_timeout` (default 7 s) so a hung upstream
-        // gateway node on attempt 1 cannot consume the entire 15 s total budget and starve retries.
+        // gateway node on attempt 1 cannot consume the entire 15 s budget and starve retries.
         let attempt_timeout = remaining.min(timings.final_attempt_timeout);
         let attempt_num = attempt + 1;
         let attempt_started = Instant::now();
@@ -983,7 +1049,7 @@ async fn post_with_final_retries(
                 record_cooldown(cooldown_until_ms, cd_ms);
                 if attempt >= timings.final_retry_backoffs_ms.len() {
                     eprintln!(
-                        "emacs-meeting-asr: rate limited exhausted retries segment_id={seg} attempt={attempt_num} elapsed_ms={elapsed_ms} cooldown_ms={cd_ms}: {message}"
+                        "stenel-audio-asr: rate limited exhausted retries segment_id={seg} attempt={attempt_num} elapsed_ms={elapsed_ms} cooldown_ms={cd_ms}: {message}"
                     );
                     return Err(AsrHttpError::Transient { message });
                 }
@@ -993,12 +1059,12 @@ async fn post_with_final_retries(
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left <= Duration::from_millis(50) || sleep_dur >= left {
                     eprintln!(
-                        "emacs-meeting-asr: rate limited no remaining budget segment_id={seg} attempt={attempt_num} elapsed_ms={elapsed_ms} cooldown_ms={cd_ms}: {message}"
+                        "stenel-audio-asr: rate limited no remaining budget segment_id={seg} attempt={attempt_num} elapsed_ms={elapsed_ms} cooldown_ms={cd_ms}: {message}"
                     );
                     return Err(AsrHttpError::Transient { message });
                 }
                 eprintln!(
-                    "emacs-meeting-asr: rate limited retrying segment_id={seg} attempt={attempt_num} elapsed_ms={elapsed_ms} backoff_ms={backoff_ms}: {message}"
+                    "stenel-audio-asr: rate limited retrying segment_id={seg} attempt={attempt_num} elapsed_ms={elapsed_ms} backoff_ms={backoff_ms}: {message}"
                 );
                 tokio::select! {
                     biased;
@@ -1010,7 +1076,7 @@ async fn post_with_final_retries(
                 let elapsed_ms = attempt_started.elapsed().as_millis();
                 if attempt >= timings.final_retry_backoffs_ms.len() {
                     eprintln!(
-                        "emacs-meeting-asr: final request failed after retries segment_id={seg} attempt={attempt_num} elapsed_ms={elapsed_ms}: {message}"
+                        "stenel-audio-asr: final request failed after retries segment_id={seg} attempt={attempt_num} elapsed_ms={elapsed_ms}: {message}"
                     );
                     return Err(AsrHttpError::Transient { message });
                 }
@@ -1020,12 +1086,12 @@ async fn post_with_final_retries(
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left <= Duration::from_millis(50) || sleep_dur >= left {
                     eprintln!(
-                        "emacs-meeting-asr: final request budget exhausted before retry segment_id={seg} attempt={attempt_num} elapsed_ms={elapsed_ms}: {message}"
+                        "stenel-audio-asr: final request budget exhausted before retry segment_id={seg} attempt={attempt_num} elapsed_ms={elapsed_ms}: {message}"
                     );
                     return Err(AsrHttpError::Transient { message });
                 }
                 eprintln!(
-                    "emacs-meeting-asr: transient failure retrying segment_id={seg} attempt={attempt_num} elapsed_ms={elapsed_ms} backoff_ms={backoff_ms}: {message}"
+                    "stenel-audio-asr: transient failure retrying segment_id={seg} attempt={attempt_num} elapsed_ms={elapsed_ms} backoff_ms={backoff_ms}: {message}"
                 );
                 tokio::select! {
                     biased;
@@ -1159,7 +1225,7 @@ async fn execute_final_request(
 // Hybrid-Mode Background Single-Utterance Cloud ASR Refiner
 // ============================================================================
 
-/// Result of a single-utterance background cloud ASR refinement call via [`CloudAsrRefiner`].
+/// Result of a single-utterance cloud ASR refinement call via [`CloudAsrRefiner`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CloudRefineResult {
     /// Cloud ASR succeeded (`text` is trimmed and may be empty if the gateway detected silence).
@@ -1201,11 +1267,14 @@ fn lower_hard_cap_atomic(max_utterance_ms: &AtomicU64) -> Option<u64> {
     }
 }
 
-/// Cloneable background single-utterance cloud ASR refiner for hybrid mode.
+/// Cloneable single-utterance cloud ASR refiner for hybrid mode.
 ///
-/// Shares one direct HTTP/1.1 [`reqwest::Client`], [`Semaphore`] (3 permits), 429 rate-limit
-/// cooldown timestamp, dynamic hard-cap limit (shared with D2 VAD), and atomic `paused`
-/// circuit-breaker across concurrent background refinement tasks.
+/// Shares one direct HTTP/1.1 [`reqwest::Client`], ASR-dedicated 429 rate-limit cooldown
+/// timestamp, dynamic hard-cap limit (shared with D2 VAD), and atomic `paused` circuit-breaker.
+///
+/// Use [`Self::new`] / [`Self::new_with_isolated_cooldown`] for background Branch-A refinement
+/// (`Semaphore(3)`), and [`Self::new_foreground_sibling`] / [`Self::with_separate_semaphore`]
+/// for foreground Branch-B empty-draft fallback (`Semaphore(2)`).
 #[derive(Clone)]
 pub struct CloudAsrRefiner {
     config: AsrSessionConfig,
@@ -1219,12 +1288,8 @@ pub struct CloudAsrRefiner {
 }
 
 impl CloudAsrRefiner {
-    /// Construct a new [`CloudAsrRefiner`] with an ASR-dedicated 429 cooldown timestamp,
-    /// dynamic hard cap, and pause circuit-breaker.
-    ///
-    /// Callers SHOULD pass an ASR-only `asr_cooldown_until_ms` (separate from D4 corrector's
-    /// cooldown) so DeepSeek 429 rate limits never trip cloud ASR refinement, or use
-    /// [`Self::new_with_isolated_cooldown`].
+    /// Construct a background Branch-A [`CloudAsrRefiner`] (`Semaphore(3)`) with an ASR-dedicated
+    /// 429 cooldown timestamp, dynamic hard cap, and pause circuit-breaker.
     pub fn new(
         config: AsrSessionConfig,
         asr_cooldown_until_ms: Arc<AtomicU64>,
@@ -1240,8 +1305,8 @@ impl CloudAsrRefiner {
         )
     }
 
-    /// Construct a new [`CloudAsrRefiner`] owning a dedicated, isolated 429 cooldown atomic
-    /// completely decoupled from D4 corrector rate limits.
+    /// Construct a background Branch-A [`CloudAsrRefiner`] owning a dedicated, isolated 429
+    /// cooldown atomic completely decoupled from D4 corrector rate limits.
     pub fn new_with_isolated_cooldown(
         config: AsrSessionConfig,
         max_utterance_ms: Arc<AtomicU64>,
@@ -1263,10 +1328,6 @@ impl CloudAsrRefiner {
     /// Derive a sibling [`CloudAsrRefiner`] sharing the same warmed HTTP/1.1 connection pool,
     /// ASR 429 cooldown, dynamic hard-cap limit, and pause circuit-breaker, but backed by an
     /// independent [`Semaphore`] of `max_concurrency` permits.
-    ///
-    /// Used in hybrid mode to isolate foreground Branch-B empty-draft fallbacks (`Semaphore(2)`)
-    /// from background Branch-A refinement traffic (`Semaphore(3)`) so Branch B is never
-    /// head-of-line blocked by a burst of background refinements.
     pub fn with_separate_semaphore(&self, max_concurrency: usize) -> Self {
         Self {
             config: self.config.clone(),
@@ -1278,6 +1339,13 @@ impl CloudAsrRefiner {
             paused: Arc::clone(&self.paused),
             timings: self.timings,
         }
+    }
+
+    /// Derive the foreground Branch-B sibling [`CloudAsrRefiner`] (`Semaphore(2)`), physically
+    /// isolated from Branch-A's `Semaphore(3)` while sharing the warmed HTTP/1.1 pool and
+    /// ASR-dedicated 429 cooldown.
+    pub fn new_foreground_sibling(&self) -> Self {
+        self.with_separate_semaphore(BRANCH_B_CLOUD_CONCURRENCY)
     }
 
     fn with_timings(
@@ -1333,11 +1401,6 @@ impl CloudAsrRefiner {
     }
 
     /// Run a single-utterance high-precision cloud ASR refinement over 16 kHz mono `pcm`.
-    ///
-    /// Reuses in-memory 44-byte WAV Data URI encoding, `Semaphore(3)` concurrency cap,
-    /// 15 s total budget with per-attempt 7 s cap and up to 2 transient retries, HTTP 413
-    /// midpoint lowest-energy valley bisection + atomic hard-cap halving, multi-schema response
-    /// parsing, and atomic single-report 4xx classification.
     pub async fn refine_pcm(
         &self,
         pcm: &[i16],
@@ -1399,7 +1462,7 @@ impl CloudAsrRefiner {
             },
         };
 
-        // Re-check cancellation, circuit-breaker, and cooldown after waiting on Semaphore(3).
+        // Re-check cancellation, circuit-breaker, and cooldown after waiting on Semaphore.
         if cancel.is_cancelled() {
             return CloudRefineResult::Cancelled;
         }
@@ -1442,7 +1505,7 @@ impl CloudAsrRefiner {
                 new_hard_cap_ms,
             },
             FinalSubtaskOutcome::Fatal { code, message } => {
-                // Atomic single-report circuit-breaker across Semaphore(3) concurrent tasks.
+                // Atomic single-report circuit-breaker across concurrent tasks.
                 if !self.paused.swap(true, Ordering::AcqRel) {
                     CloudRefineResult::FatalConfig { code, message }
                 } else {
@@ -1466,7 +1529,6 @@ impl CloudAsrRefiner {
 struct ActiveUtterance {
     seg_seq: u64,
     segment_id: String,
-    start_ms: u64,
     pcm: Vec<i16>,
     last_interim_samples: usize,
     interim_in_flight: bool,
@@ -1479,8 +1541,6 @@ struct ActiveUtterance {
 
 struct FinalSlot {
     segment_id: String,
-    start_ms: u64,
-    end_ms: u64,
     text: Option<String>,
     had_non_empty_interim: bool,
 }
@@ -1495,14 +1555,13 @@ struct InterimTaskResult {
 struct FinalTaskResult {
     seg_seq: u64,
     segment_id: String,
-    start_ms: u64,
-    end_ms: u64,
     had_non_empty_interim: bool,
     payload_too_large_msg: Option<String>,
     outcome: FinalSubtaskOutcome,
 }
 
-/// Single-actor HTTP micro-slice streaming ASR engine.
+/// Single-actor HTTP micro-slice streaming ASR engine for cloud-only fallback mode
+/// (`600 / 1100 / 1800 ms` stepping without extra `1.5 * RTT` penalty).
 pub struct AsrActor {
     config: AsrSessionConfig,
     endpoint: String,
@@ -1513,9 +1572,6 @@ pub struct AsrActor {
 
 impl AsrActor {
     /// Construct a new ASR actor with an ASR-dedicated `asr_cooldown_until_ms` (epoch ms).
-    ///
-    /// Callers SHOULD keep this atomic separate from D4 corrector cooldown, or use
-    /// [`Self::new_with_isolated_cooldown`].
     pub fn new(
         config: AsrSessionConfig,
         asr_cooldown_until_ms: Arc<AtomicU64>,
@@ -1564,12 +1620,6 @@ impl AsrActor {
     }
 
     /// Run the single `tokio::select!` ASR actor loop.
-    ///
-    /// - When `input_rx` closes (Stage 1 of graceful `stop_session` drain), cancels any in-flight
-    ///   `interim` and continues draining all spawned `utterance_final` tasks in strict `seg_seq`
-    ///   order until `in_flight_finals == 0` or `cancel` is triggered.
-    /// - When `cancel` is triggered (`drain_corrections = false`, UDS EOF, or fatal error),
-    ///   cancels in-flight tasks and exits promptly.
     pub async fn run(
         self,
         mut input_rx: mpsc::Receiver<AsrInput>,
@@ -1656,8 +1706,6 @@ impl AsrActor {
                                     buf.seg_seq,
                                     FinalSlot {
                                         segment_id: buf.segment_id,
-                                        start_ms: buf.start_ms,
-                                        end_ms: buf.start_ms.saturating_add(samples_to_ms(buf.pcm.len())),
                                         text: None,
                                         had_non_empty_interim: buf.had_non_empty_interim,
                                     },
@@ -1709,7 +1757,7 @@ impl ActorState {
             return;
         }
         match input {
-            AsrInput::SpeechStart { start_ms } => {
+            AsrInput::SpeechStart => {
                 // Ensure any orphaned previous active utterance still occupies its seg_seq slot.
                 if let Some(mut old) = self.active_buf.take() {
                     if let Some(tok) = old.interim_cancel.take() {
@@ -1719,8 +1767,6 @@ impl ActorState {
                         old.seg_seq,
                         FinalSlot {
                             segment_id: old.segment_id,
-                            start_ms: old.start_ms,
-                            end_ms: start_ms,
                             text: None,
                             had_non_empty_interim: old.had_non_empty_interim,
                         },
@@ -1736,7 +1782,6 @@ impl ActorState {
                 self.active_buf = Some(ActiveUtterance {
                     seg_seq,
                     segment_id,
-                    start_ms,
                     pcm,
                     last_interim_samples: 0,
                     interim_in_flight: false,
@@ -1749,17 +1794,13 @@ impl ActorState {
 
                 self.maybe_spawn_interim();
             }
-            AsrInput::AudioChunk {
-                pcm_s16le,
-                ts_ms: _,
-            } => {
+            AsrInput::AudioChunk { pcm_s16le } => {
                 if let Some(buf) = self.active_buf.as_mut() {
                     buf.pcm.extend_from_slice(&pcm_s16le);
                     self.maybe_spawn_interim();
                 }
             }
             AsrInput::SpeechEnd {
-                end_ms,
                 trim_tail_samples,
                 split_tail_samples,
             } => {
@@ -1783,8 +1824,6 @@ impl ActorState {
                         buf.seg_seq,
                         FinalSlot {
                             segment_id: buf.segment_id,
-                            start_ms: buf.start_ms,
-                            end_ms,
                             text: None,
                             had_non_empty_interim: buf.had_non_empty_interim,
                         },
@@ -1793,7 +1832,7 @@ impl ActorState {
                     return;
                 }
 
-                self.spawn_final_task(buf, end_ms);
+                self.spawn_final_task(buf);
             }
         }
     }
@@ -1865,7 +1904,7 @@ impl ActorState {
         });
     }
 
-    fn spawn_final_task(&mut self, buf: ActiveUtterance, end_ms: u64) {
+    fn spawn_final_task(&mut self, buf: ActiveUtterance) {
         self.in_flight_finals += 1;
 
         let sem = Arc::clone(&self.final_semaphore);
@@ -1881,12 +1920,11 @@ impl ActorState {
 
         let seg_seq = buf.seg_seq;
         let segment_id = buf.segment_id;
-        let start_ms = buf.start_ms;
         let had_non_empty_interim = buf.had_non_empty_interim;
         let pcm = buf.pcm;
 
         tokio::spawn(async move {
-            // Semaphore(3) acquired strictly inside the spawned subtask, never blocking Actor loop.
+            // Semaphore(3) acquired inside the spawned subtask, never blocking the actor loop.
             let permit = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => None,
@@ -1912,12 +1950,9 @@ impl ActorState {
                 None => (FinalSubtaskOutcome::Cancelled, None),
             };
 
-            // Always deliver a FinalTaskResult slot back to the Actor so next_emit_seq never stalls.
             let _ = tx.send(FinalTaskResult {
                 seg_seq,
                 segment_id,
-                start_ms,
-                end_ms,
                 had_non_empty_interim,
                 payload_too_large_msg,
                 outcome,
@@ -1926,7 +1961,6 @@ impl ActorState {
     }
 
     async fn handle_interim_result(&mut self, res: InterimTaskResult) {
-        // Every exit path MUST validate `resp.seg_seq == active_buf.seg_seq` before clearing single-flight.
         if let Some(buf) = self.active_buf.as_mut()
             && buf.seg_seq == res.seg_seq
         {
@@ -1993,7 +2027,7 @@ impl ActorState {
             }
             Err(AsrHttpError::Transient { message }) => {
                 eprintln!(
-                    "emacs-meeting-asr: interim transient failure (no retry, segment_id={}): {message}",
+                    "stenel-audio-asr: interim transient failure (no retry, segment_id={}): {message}",
                     res.segment_id
                 );
             }
@@ -2074,8 +2108,6 @@ impl ActorState {
             res.seg_seq,
             FinalSlot {
                 segment_id: res.segment_id,
-                start_ms: res.start_ms,
-                end_ms: res.end_ms,
                 text: text_opt,
                 had_non_empty_interim: res.had_non_empty_interim,
             },
@@ -2096,8 +2128,6 @@ impl ActorState {
                                 segment_id: ready.segment_id,
                                 revision: 100,
                                 text,
-                                start_ms: ready.start_ms,
-                                end_ms: ready.end_ms,
                             })
                             .await;
                     }
@@ -2118,7 +2148,6 @@ impl ActorState {
             self.next_emit_seq += 1;
         }
 
-        // If next_emit_seq has caught up to active_buf, trigger a catch-up interim immediately.
         self.maybe_spawn_interim();
     }
 }
@@ -2145,6 +2174,7 @@ mod tests {
         extra_headers: Vec<(String, String)>,
         body: String,
         delay: Duration,
+        keep_alive: bool,
     }
 
     impl MockHttpResponse {
@@ -2155,6 +2185,7 @@ mod tests {
                     200 => "OK",
                     400 => "Bad Request",
                     401 => "Unauthorized",
+                    402 => "Payment Required",
                     403 => "Forbidden",
                     404 => "Not Found",
                     413 => "Payload Too Large",
@@ -2165,6 +2196,7 @@ mod tests {
                 extra_headers: Vec::new(),
                 body: body.into(),
                 delay: Duration::ZERO,
+                keep_alive: false,
             }
         }
 
@@ -2175,6 +2207,11 @@ mod tests {
 
         fn with_header(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
             self.extra_headers.push((k.into(), v.into()));
+            self
+        }
+
+        fn with_keep_alive(mut self) -> Self {
+            self.keep_alive = true;
             self
         }
     }
@@ -2199,25 +2236,27 @@ mod tests {
         }
     }
 
-    async fn read_http_request(stream: &TcpStream) -> Option<RecordedHttpRequest> {
-        let mut buf = Vec::with_capacity(4096);
+    async fn read_http_request(
+        stream: &TcpStream,
+        leftover: &mut Vec<u8>,
+    ) -> Option<RecordedHttpRequest> {
         let mut tmp = [0u8; 8192];
         let header_end;
         loop {
-            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            if let Some(pos) = leftover.windows(4).position(|w| w == b"\r\n\r\n") {
                 header_end = pos + 4;
                 break;
             }
             stream.readable().await.ok()?;
             match stream.try_read(&mut tmp) {
                 Ok(0) => return None,
-                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                Ok(n) => leftover.extend_from_slice(&tmp[..n]),
                 Err(e) if e.kind() == ErrorKind::WouldBlock => continue,
                 Err(_) => return None,
             }
         }
 
-        let header_str = String::from_utf8_lossy(&buf[..header_end - 4]);
+        let header_str = String::from_utf8_lossy(&leftover[..header_end - 4]).into_owned();
         let mut lines = header_str.split("\r\n");
         let req_line = lines.next()?;
         let mut req_parts = req_line.split_whitespace();
@@ -2236,17 +2275,20 @@ mod tests {
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
 
-        while buf.len() < header_end + content_len {
+        while leftover.len() < header_end + content_len {
             stream.readable().await.ok()?;
             match stream.try_read(&mut tmp) {
                 Ok(0) => break,
-                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                Ok(n) => leftover.extend_from_slice(&tmp[..n]),
                 Err(e) if e.kind() == ErrorKind::WouldBlock => continue,
                 Err(_) => return None,
             }
         }
 
-        let body = buf[header_end..buf.len().min(header_end + content_len)].to_vec();
+        let body_end = leftover.len().min(header_end + content_len);
+        let body = leftover[header_end..body_end].to_vec();
+        leftover.drain(..body_end);
+
         Some(RecordedHttpRequest {
             method,
             path,
@@ -2272,13 +2314,20 @@ mod tests {
 
     async fn spawn_mock_asr_server<F>(
         handler: F,
-    ) -> (String, CancellationToken, tokio::task::JoinHandle<()>)
+    ) -> (
+        String,
+        Arc<AtomicUsize>,
+        CancellationToken,
+        tokio::task::JoinHandle<()>,
+    )
     where
         F: Fn(RecordedHttpRequest) -> MockHttpResponse + Send + Sync + 'static,
     {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock tcp");
         let addr = listener.local_addr().unwrap();
         let base_url = format!("http://{addr}");
+        let conn_count = Arc::new(AtomicUsize::new(0));
+        let conn_bg = Arc::clone(&conn_count);
         let stop = CancellationToken::new();
         let stop_bg = stop.clone();
         let handler = Arc::new(handler);
@@ -2290,1615 +2339,735 @@ mod tests {
                     _ = stop_bg.cancelled() => break,
                     res = listener.accept() => {
                         let Ok((stream, _)) = res else { break };
+                        conn_bg.fetch_add(1, Ordering::SeqCst);
                         let h = Arc::clone(&handler);
                         tokio::spawn(async move {
-                            let Some(req) = read_http_request(&stream).await else { return };
-                            let resp = h(req);
-                            if !resp.delay.is_zero() {
-                                tokio::time::sleep(resp.delay).await;
+                            let mut leftover = Vec::with_capacity(4096);
+                            loop {
+                                let Some(req) = read_http_request(&stream, &mut leftover).await else {
+                                    break;
+                                };
+                                let resp = h(req);
+                                if !resp.delay.is_zero() {
+                                    tokio::time::sleep(resp.delay).await;
+                                }
+                                let conn_hdr = if resp.keep_alive { "keep-alive" } else { "close" };
+                                let mut raw = format!(
+                                    "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {}\r\n",
+                                    resp.status,
+                                    resp.reason,
+                                    resp.body.len(),
+                                    conn_hdr,
+                                );
+                                for (k, v) in &resp.extra_headers {
+                                    raw.push_str(&format!("{k}: {v}\r\n"));
+                                }
+                                raw.push_str("\r\n");
+                                raw.push_str(&resp.body);
+                                write_all_tcp(&stream, raw.as_bytes()).await;
+                                if !resp.keep_alive {
+                                    break;
+                                }
                             }
-                            let mut raw = format!(
-                                "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
-                                resp.status,
-                                resp.reason,
-                                resp.body.len()
-                            );
-                            for (k, v) in resp.extra_headers {
-                                raw.push_str(&format!("{k}: {v}\r\n"));
-                            }
-                            raw.push_str("\r\n");
-                            raw.push_str(&resp.body);
-                            write_all_tcp(&stream, raw.as_bytes()).await;
                         });
                     }
                 }
             }
         });
 
-        (base_url, stop, handle)
-    }
-
-    fn decode_wav_pcm_from_request(body: &[u8]) -> Vec<i16> {
-        let v: serde_json::Value = serde_json::from_slice(body).expect("valid json req");
-        let messages = v["input"]["messages"].as_array().expect("messages array");
-        let user_msg = messages
-            .iter()
-            .find(|m| m["role"] == "user")
-            .expect("user message");
-        let uri = user_msg["content"][0]["input_audio"]["data"]
-            .as_str()
-            .expect("data uri");
-        let b64 = uri
-            .strip_prefix("data:audio/wav;base64,")
-            .expect("wav data uri prefix");
-        let wav = BASE64_STANDARD.decode(b64).expect("valid base64");
-        assert!(wav.len() >= 44);
-        wav[44..]
-            .chunks_exact(2)
-            .map(|c| i16::from_le_bytes([c[0], c[1]]))
-            .collect()
+        (base_url, conn_count, stop, handle)
     }
 
     #[test]
-    fn wav_44_byte_header_and_data_uri_integrity() {
-        let samples: Vec<i16> = vec![0, 1234, -5678, i16::MAX, i16::MIN];
-        let uri = encode_wav_data_uri(&samples);
-        let b64 = uri
-            .strip_prefix("data:audio/wav;base64,")
-            .expect("expected data:audio/wav;base64, prefix");
-        let wav = BASE64_STANDARD.decode(b64).expect("valid base64");
-
-        assert_eq!(wav.len(), 44 + samples.len() * 2);
+    fn wav_encoding_and_data_uri_round_trip() {
+        let pcm: Vec<i16> = vec![0, 1000, -1000, i16::MAX, i16::MIN];
+        let wav = encode_wav_bytes(&pcm);
+        assert_eq!(wav.len(), 44 + pcm.len() * 2);
         assert_eq!(&wav[0..4], b"RIFF");
-        assert_eq!(
-            u32::from_le_bytes(wav[4..8].try_into().unwrap()),
-            36 + (samples.len() * 2) as u32
-        );
         assert_eq!(&wav[8..12], b"WAVE");
         assert_eq!(&wav[12..16], b"fmt ");
-        assert_eq!(u32::from_le_bytes(wav[16..20].try_into().unwrap()), 16);
-        assert_eq!(u16::from_le_bytes(wav[20..22].try_into().unwrap()), 1); // PCM
-        assert_eq!(u16::from_le_bytes(wav[22..24].try_into().unwrap()), 1); // mono
-        assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 16_000); // 16 kHz
-        assert_eq!(u32::from_le_bytes(wav[28..32].try_into().unwrap()), 32_000); // byte rate
-        assert_eq!(u16::from_le_bytes(wav[32..34].try_into().unwrap()), 2); // block align
-        assert_eq!(u16::from_le_bytes(wav[34..36].try_into().unwrap()), 16); // 16-bit
+        assert_eq!(u16::from_le_bytes([wav[20], wav[21]]), 1); // PCM
+        assert_eq!(u16::from_le_bytes([wav[22], wav[23]]), 1); // mono
+        assert_eq!(
+            u32::from_le_bytes([wav[24], wav[25], wav[26], wav[27]]),
+            16_000
+        );
         assert_eq!(&wav[36..40], b"data");
         assert_eq!(
-            u32::from_le_bytes(wav[40..44].try_into().unwrap()),
-            (samples.len() * 2) as u32
+            u32::from_le_bytes([wav[40], wav[41], wav[42], wav[43]]),
+            (pcm.len() * 2) as u32
         );
 
-        let decoded: Vec<i16> = wav[44..]
-            .chunks_exact(2)
-            .map(|c| i16::from_le_bytes([c[0], c[1]]))
-            .collect();
-        assert_eq!(decoded, samples);
-    }
-
-    #[tokio::test]
-    async fn single_flight_interim_gating_and_request_schema_compliance() {
-        let seen_requests = Arc::new(Mutex::new(Vec::<(String, usize, serde_json::Value)>::new()));
-        let seen_bg = Arc::clone(&seen_requests);
-        let in_flight_now = Arc::new(AtomicUsize::new(0));
-        let max_in_flight = Arc::new(AtomicUsize::new(0));
-        let in_flight_bg = Arc::clone(&in_flight_now);
-        let max_bg = Arc::clone(&max_in_flight);
-
-        let (base_url, stop_srv, _srv) = spawn_mock_asr_server(move |req| {
-            let cur = in_flight_bg.fetch_add(1, Ordering::SeqCst) + 1;
-            max_bg.fetch_max(cur, Ordering::SeqCst);
-
-            assert_eq!(req.method, "POST");
-            assert_eq!(req.path, "/v1/services/aigc/multimodal-generation/generation");
-            assert_eq!(
-                req.headers.get("authorization").map(String::as_str),
-                Some("Bearer test-asr-key")
-            );
-            assert_eq!(
-                req.headers.get("x-dashscope-sse").map(String::as_str),
-                Some("disable")
-            );
-
-            let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
-            assert_eq!(v["model"], "qwen-audio-3.0-asr-flash");
-            assert_eq!(v["parameters"]["format"], "wav");
-            assert_eq!(v["parameters"]["sample_rate"], "16000");
-            assert_eq!(v["parameters"]["asr_options"]["enable_itn"], true);
-            assert!(
-                v["parameters"]["asr_options"].get("language").is_none(),
-                "asr_options.language MUST be omitted for mixed Mandarin/Cantonese/English"
-            );
-
-            let pcm = decode_wav_pcm_from_request(&req.body);
-            let count = {
-                let mut guard = seen_bg.lock().unwrap();
-                guard.push((req.path.clone(), pcm.len(), v));
-                guard.len()
-            };
-
-            // Slow first interim slightly so chunks arriving while in flight are suppressed.
-            let resp = MockHttpResponse::json(200, dashscope_ok_json(&format!("预览-{count}")))
-                .with_delay(Duration::from_millis(80));
-            in_flight_bg.fetch_sub(1, Ordering::SeqCst);
-            resp
-        })
-        .await;
-
-        let cooldown = Arc::new(AtomicU64::new(0));
-        let actor = AsrActor::new(
-            AsrSessionConfig {
-                base_url,
-                api_key: "test-asr-key".into(),
-                model: "qwen-audio-3.0-asr-flash".into(),
-            },
-            cooldown,
-        )
-        .unwrap();
-
-        let (in_tx, in_rx) = mpsc::channel(32);
-        let (_ctx_tx, ctx_rx) = mpsc::channel(8);
-        let (ev_tx, mut ev_rx) = mpsc::channel(32);
-        let cancel = CancellationToken::new();
-        let actor_handle = tokio::spawn(actor.run(in_rx, ctx_rx, ev_tx, cancel.clone()));
-
-        in_tx.send(AsrInput::SpeechStart { start_ms: 0 }).await.unwrap();
-        // Send 1000 ms (> 900 ms) -> triggers single-flight interim #1.
-        in_tx
-            .send(AsrInput::AudioChunk {
-                pcm_s16le: vec![100; 16_000],
-                ts_ms: 1000,
-            })
-            .await
-            .unwrap();
-        // Immediately push another 1200 ms while interim #1 is still in flight -> must NOT fire concurrently!
-        in_tx
-            .send(AsrInput::AudioChunk {
-                pcm_s16le: vec![100; 19_200],
-                ts_ms: 2200,
-            })
-            .await
-            .unwrap();
-
-        let ev1 = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            ev1,
-            AsrEvent::Interim {
-                segment_id: "seg-000001".into(),
-                revision: 0,
-                text: "预览-1".into(),
-            }
-        );
-
-        // After interim #1 returns, the accumulated 1200 ms (>= 900 ms and >= 1.5*80ms) fires interim #2.
-        let ev2 = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            ev2,
-            AsrEvent::Interim {
-                segment_id: "seg-000001".into(),
-                revision: 0,
-                text: "预览-2".into(),
-            }
-        );
-        assert_eq!(
-            max_in_flight.load(Ordering::SeqCst),
-            1,
-            "single-flight invariant violated: concurrent interims detected"
-        );
-
-        // Finish segment 1, then immediately start segment 2 while seg-1 final is running
-        // and verify seg-2 does NOT emit interim until seg-1 final completes (`seg_seq == next_emit_seq`).
-        drop(in_tx);
-        actor_handle.await.unwrap();
-        stop_srv.cancel();
-    }
-
-    #[tokio::test]
-    async fn out_of_order_finals_emit_in_strict_seg_seq_order_and_gate_seg2_interim() {
-        let req_idx = Arc::new(AtomicUsize::new(0));
-        let req_idx_bg = Arc::clone(&req_idx);
-        let saw_seg2_interim_before_seg1 = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let seg1_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let seg1_done_bg = Arc::clone(&seg1_done);
-        let flag_bg = Arc::clone(&saw_seg2_interim_before_seg1);
-
-        let (base_url, stop_srv, _srv) = spawn_mock_asr_server(move |req| {
-            let pcm = decode_wav_pcm_from_request(&req.body);
-            let marker = pcm.first().copied().unwrap_or(0);
-            let _n = req_idx_bg.fetch_add(1, Ordering::SeqCst);
-
-            match marker {
-                // Segment 1: slow final (220 ms)
-                1 => {
-                    let seg1_done_bg = Arc::clone(&seg1_done_bg);
-                    // Mark done right before reply? Better: check ordering by marker & delay.
-                    let _ = seg1_done_bg;
-                    MockHttpResponse::json(200, dashscope_ok_json("第一句粤语"))
-                        .with_delay(Duration::from_millis(220))
-                }
-                // Segment 2: fast final (10 ms)
-                2 => {
-                    if pcm.len() == 16_000 && !seg1_done_bg.load(Ordering::SeqCst) {
-                        // If seg-2 fired an interim (16000 samples) before seg-1 finished!
-                        flag_bg.store(true, Ordering::SeqCst);
-                    }
-                    MockHttpResponse::json(200, dashscope_ok_json("第二句英文 Emacs"))
-                        .with_delay(Duration::from_millis(10))
-                }
-                _ => MockHttpResponse::json(200, dashscope_ok_json("未知")),
-            }
-        })
-        .await;
-
-        let actor = AsrActor::new(
-            AsrSessionConfig {
-                base_url,
-                api_key: "k".into(),
-                model: "m".into(),
-            },
-            Arc::new(AtomicU64::new(0)),
-        )
-        .unwrap();
-
-        let (in_tx, in_rx) = mpsc::channel(32);
-        let (_ctx_tx, ctx_rx) = mpsc::channel(8);
-        let (ev_tx, mut ev_rx) = mpsc::channel(32);
-        let cancel = CancellationToken::new();
-        let handle = tokio::spawn(actor.run(in_rx, ctx_rx, ev_tx, cancel));
-
-        // Segment 1: 400 ms (< 900 ms so no interim), then SpeechEnd (slow 220 ms final).
-        in_tx.send(AsrInput::SpeechStart { start_ms: 0 }).await.unwrap();
-        in_tx
-            .send(AsrInput::AudioChunk {
-                pcm_s16le: vec![1; 6_400],
-                ts_ms: 400,
-            })
-            .await
-            .unwrap();
-        in_tx
-            .send(AsrInput::SpeechEnd {
-                end_ms: 400,
-                trim_tail_samples: 0,
-                split_tail_samples: 0,
-            })
-            .await
-            .unwrap();
-
-        // Segment 2 starts immediately with 1000 ms audio (>= 900 ms): MUST NOT fire interim
-        // because active_buf.seg_seq (2) != next_emit_seq (1)!
-        in_tx.send(AsrInput::SpeechStart { start_ms: 500 }).await.unwrap();
-        in_tx
-            .send(AsrInput::AudioChunk {
-                pcm_s16le: vec![2; 16_000],
-                ts_ms: 1500,
-            })
-            .await
-            .unwrap();
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        // Now push 160 more samples and end Segment 2 (total 16_160 samples, fast 10 ms final).
-        in_tx
-            .send(AsrInput::AudioChunk {
-                pcm_s16le: vec![2; 160],
-                ts_ms: 1510,
-            })
-            .await
-            .unwrap();
-        in_tx
-            .send(AsrInput::SpeechEnd {
-                end_ms: 1510,
-                trim_tail_samples: 0,
-                split_tail_samples: 0,
-            })
-            .await
-            .unwrap();
-        drop(in_tx);
-
-        let mut events = Vec::new();
-        while let Some(ev) = ev_rx.recv().await {
-            events.push(ev);
-        }
-        handle.await.unwrap();
-        stop_srv.cancel();
-
-        assert!(
-            !saw_seg2_interim_before_seg1.load(Ordering::SeqCst),
-            "seg-2 must NOT fire interim while seg-1 final is pending (seg_seq != next_emit_seq)"
-        );
-        assert_eq!(
-            events,
-            vec![
-                AsrEvent::UtteranceFinal {
-                    segment_id: "seg-000001".into(),
-                    revision: 100,
-                    text: "第一句粤语".into(),
-                    start_ms: 0,
-                    end_ms: 400,
-                },
-                AsrEvent::UtteranceFinal {
-                    segment_id: "seg-000002".into(),
-                    revision: 100,
-                    text: "第二句英文 Emacs".into(),
-                    start_ms: 500,
-                    end_ms: 1510,
-                },
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn empty_final_clears_previous_non_empty_interim_preview() {
-        let call_num = Arc::new(AtomicUsize::new(0));
-        let call_bg = Arc::clone(&call_num);
-
-        let (base_url, stop_srv, _srv) = spawn_mock_asr_server(move |_req| {
-            let n = call_bg.fetch_add(1, Ordering::SeqCst);
-            if n == 0 {
-                // Interim returns non-empty noise hallucination
-                MockHttpResponse::json(200, dashscope_ok_json("呃"))
-            } else {
-                // Final returns empty content array [] (silence)
-                MockHttpResponse::json(200, dashscope_ok_json(""))
-            }
-        })
-        .await;
-
-        let actor = AsrActor::new(
-            AsrSessionConfig {
-                base_url,
-                api_key: "k".into(),
-                model: "m".into(),
-            },
-            Arc::new(AtomicU64::new(0)),
-        )
-        .unwrap();
-
-        let (in_tx, in_rx) = mpsc::channel(16);
-        let (_ctx_tx, ctx_rx) = mpsc::channel(8);
-        let (ev_tx, mut ev_rx) = mpsc::channel(16);
-        let handle = tokio::spawn(actor.run(in_rx, ctx_rx, ev_tx, CancellationToken::new()));
-
-        in_tx.send(AsrInput::SpeechStart { start_ms: 0 }).await.unwrap();
-        in_tx
-            .send(AsrInput::AudioChunk {
-                pcm_s16le: vec![50; 16_000],
-                ts_ms: 1000,
-            })
-            .await
-            .unwrap();
-
-        // Wait for non-empty interim first.
-        let ev1 = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            ev1,
-            AsrEvent::Interim {
-                segment_id: "seg-000001".into(),
-                revision: 0,
-                text: "呃".into(),
-            }
-        );
-
-        // Now end speech -> final returns empty -> actor MUST emit empty Interim to clear preview-ov!
-        in_tx
-            .send(AsrInput::SpeechEnd {
-                end_ms: 1000,
-                trim_tail_samples: 0,
-                split_tail_samples: 0,
-            })
-            .await
-            .unwrap();
-        drop(in_tx);
-
-        let ev2 = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            ev2,
-            AsrEvent::Interim {
-                segment_id: "seg-000001".into(),
-                revision: 0,
-                text: String::new(),
-            }
-        );
-        assert!(ev_rx.recv().await.is_none());
-
-        handle.await.unwrap();
-        stop_srv.cancel();
-    }
-
-    #[tokio::test]
-    async fn final_retries_500_and_recovers() {
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let attempts_bg = Arc::clone(&attempts);
-
-        let (base_url, stop_srv, _srv) = spawn_mock_asr_server(move |_req| {
-            let n = attempts_bg.fetch_add(1, Ordering::SeqCst);
-            if n < 2 {
-                MockHttpResponse::json(500, r#"{"code":"InternalError","message":"temp busy"}"#)
-            } else {
-                MockHttpResponse::json(200, dashscope_ok_json("重试恢复成功"))
-            }
-        })
-        .await;
-
-        let actor = AsrActor::with_timings(
-            AsrSessionConfig {
-                base_url,
-                api_key: "k".into(),
-                model: "m".into(),
-            },
-            Arc::new(AtomicU64::new(0)),
-            AsrTimings {
-                interim_timeout: Duration::from_secs(2),
-                final_budget: Duration::from_secs(5),
-                final_attempt_timeout: Duration::from_secs(2),
-                final_retry_backoffs_ms: [20, 40],
-                default_rate_limit_cooldown_ms: 200,
-            },
-        )
-        .unwrap();
-
-        let (in_tx, in_rx) = mpsc::channel(16);
-        let (_ctx_tx, ctx_rx) = mpsc::channel(8);
-        let (ev_tx, mut ev_rx) = mpsc::channel(16);
-        let handle = tokio::spawn(actor.run(in_rx, ctx_rx, ev_tx, CancellationToken::new()));
-
-        in_tx.send(AsrInput::SpeechStart { start_ms: 10 }).await.unwrap();
-        in_tx
-            .send(AsrInput::AudioChunk {
-                pcm_s16le: vec![42; 3_200],
-                ts_ms: 210,
-            })
-            .await
-            .unwrap();
-        in_tx
-            .send(AsrInput::SpeechEnd {
-                end_ms: 210,
-                trim_tail_samples: 0,
-                split_tail_samples: 0,
-            })
-            .await
-            .unwrap();
-        drop(in_tx);
-
-        let ev = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            ev,
-            AsrEvent::UtteranceFinal {
-                segment_id: "seg-000001".into(),
-                revision: 100,
-                text: "重试恢复成功".into(),
-                start_ms: 10,
-                end_ms: 210,
-            }
-        );
-        assert_eq!(attempts.load(Ordering::SeqCst), 3);
-
-        handle.await.unwrap();
-        stop_srv.cancel();
-    }
-
-    #[tokio::test]
-    async fn http_413_triggers_midpoint_valley_split_and_halves_hard_cap_with_6s_floor() {
-        // Construct a 6-second buffer (96_000 samples) with loud signal everywhere EXCEPT
-        // a 32 ms zero-energy valley slightly past midpoint (at samples 50_000..50_512).
-        let mut pcm = vec![9000i16; 96_000];
-        for s in &mut pcm[50_000..50_512] {
-            *s = 0;
-        }
-        let split_idx = find_midpoint_valley_split(&pcm);
-        assert!(
-            (50_000..=50_512).contains(&split_idx),
-            "expected valley split in [50000, 50512], got {split_idx}"
-        );
-
-        let received_lens = Arc::new(Mutex::new(Vec::<usize>::new()));
-        let lens_bg = Arc::clone(&received_lens);
-
-        let (base_url, stop_srv, _srv) = spawn_mock_asr_server(move |req| {
-            let chunk = decode_wav_pcm_from_request(&req.body);
-            let len = chunk.len();
-            lens_bg.lock().unwrap().push(len);
-
-            // Reject payloads > 60_000 samples with HTTP 413; accept halves.
-            if len > 60_000 {
-                MockHttpResponse::json(413, r#"{"code":"PayloadTooLarge","message":"too big"}"#)
-            } else if len == split_idx {
-                MockHttpResponse::json(200, dashscope_ok_json("上半句粤语"))
-            } else {
-                MockHttpResponse::json(200, dashscope_ok_json("下半句续接"))
-            }
-        })
-        .await;
-
-        let actor = AsrActor::new(
-            AsrSessionConfig {
-                base_url,
-                api_key: "k".into(),
-                model: "m".into(),
-            },
-            Arc::new(AtomicU64::new(0)),
-        )
-        .unwrap();
-
-        let (in_tx, in_rx) = mpsc::channel(16);
-        let (_ctx_tx, ctx_rx) = mpsc::channel(8);
-        let (ev_tx, mut ev_rx) = mpsc::channel(32);
-        let handle = tokio::spawn(actor.run(in_rx, ctx_rx, ev_tx, CancellationToken::new()));
-
-        // Send 3 consecutive 413-triggering segments to verify 20000 -> 10000 -> 6000 (floor).
-        for i in 0..3u64 {
-            in_tx
-                .send(AsrInput::SpeechStart { start_ms: i * 6000 })
-                .await
-                .unwrap();
-            in_tx
-                .send(AsrInput::AudioChunk {
-                    pcm_s16le: pcm.clone(),
-                    ts_ms: (i + 1) * 6000,
-                })
-                .await
-                .unwrap();
-            in_tx
-                .send(AsrInput::SpeechEnd {
-                    end_ms: (i + 1) * 6000,
-                    trim_tail_samples: 0,
-                    split_tail_samples: 0,
-                })
-                .await
-                .unwrap();
-            // Wait for segment's UtteranceFinal before next so interim doesn't interfere.
-            loop {
-                let ev = tokio::time::timeout(Duration::from_secs(3), ev_rx.recv())
-                    .await
-                    .unwrap()
-                    .unwrap();
-                match ev {
-                    AsrEvent::Error {
-                        code, fatal, ..
-                    } => {
-                        assert_eq!(code, ERR_ASR_PAYLOAD_TOO_LARGE);
-                        assert!(!fatal);
-                    }
-                    AsrEvent::UpdateHardCapMs(cap) => {
-                        assert!(cap == 10_000 || cap == 6_000, "unexpected cap {cap}");
-                    }
-                    AsrEvent::UtteranceFinal { text, .. } => {
-                        assert_eq!(text, "上半句粤语下半句续接");
-                        break;
-                    }
-                    AsrEvent::Interim { .. } => {}
-                }
-            }
-        }
-
-        drop(in_tx);
-        handle.await.unwrap();
-        stop_srv.cancel();
-
-        let lens = received_lens.lock().unwrap();
-        assert!(lens.contains(&split_idx));
-        assert!(lens.contains(&(pcm.len() - split_idx)));
-    }
-
-    #[tokio::test]
-    async fn fatal_error_classification_401_404_data_uri_and_bad_request() {
-        let cases: &[(&str, u16, &str, &str)] = &[
-            (
-                "401 auth",
-                401,
-                r#"{"code":"InvalidApiKey","message":"bad key","request_id":"r1"}"#,
-                ERR_ASR_AUTH_FAILED,
-            ),
-            (
-                "404 model",
-                404,
-                r#"{"code":"ModelNotFound","message":"model missing","request_id":"r2"}"#,
-                ERR_ASR_MODEL_INVALID,
-            ),
-            (
-                "400 data uri",
-                400,
-                r#"{"code":"InvalidParameter","message":"input_audio data:audio/wav base64 URI is unsupported, only http URL allowed","request_id":"r3"}"#,
-                ERR_ASR_DATA_URI_UNSUPPORTED,
-            ),
-            (
-                "400 generic",
-                400,
-                r#"{"code":"InvalidParameter","message":"sample_rate malformed","request_id":"r4"}"#,
-                ERR_ASR_BAD_REQUEST,
-            ),
-        ];
-
-        for &(label, status, body, expected_code) in cases {
-            let body_owned = body.to_owned();
-            let (base_url, stop_srv, _srv) =
-                spawn_mock_asr_server(move |_req| MockHttpResponse::json(status, body_owned.clone()))
-                    .await;
-
-            let actor = AsrActor::new(
-                AsrSessionConfig {
-                    base_url,
-                    api_key: "k".into(),
-                    model: "m".into(),
-                },
-                Arc::new(AtomicU64::new(0)),
-            )
-            .unwrap();
-
-            let (in_tx, in_rx) = mpsc::channel(16);
-            let (_ctx_tx, ctx_rx) = mpsc::channel(8);
-            let (ev_tx, mut ev_rx) = mpsc::channel(16);
-            let cancel = CancellationToken::new();
-            let handle = tokio::spawn(actor.run(in_rx, ctx_rx, ev_tx, cancel.clone()));
-
-            // Trigger via interim directly to confirm interim fatal 4xx aborts immediately without waiting for SpeechEnd!
-            in_tx.send(AsrInput::SpeechStart { start_ms: 0 }).await.unwrap();
-            in_tx
-                .send(AsrInput::AudioChunk {
-                    pcm_s16le: vec![123; 16_000],
-                    ts_ms: 1000,
-                })
-                .await
-                .unwrap();
-
-            let ev = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
-                .await
-                .expect("fatal error timeout")
-                .expect("expected fatal error event");
-            match ev {
-                AsrEvent::Error {
-                    code,
-                    fatal,
-                    message,
-                } => {
-                    assert_eq!(code, expected_code, "case {label}");
-                    assert!(fatal, "case {label} must be fatal");
-                    assert!(message.contains(&status.to_string()), "case {label}: {message}");
-                }
-                other => panic!("case {label}: expected Error, got {other:?}"),
-            }
-            assert!(
-                cancel.is_cancelled(),
-                "case {label}: fatal interim 4xx must cancel session immediately"
-            );
-
-            handle.await.unwrap();
-            stop_srv.cancel();
-        }
-    }
-
-    #[tokio::test]
-    async fn split_tail_samples_zero_loss_handoff_and_short_segment_skip() {
-        let recorded_pcms = Arc::new(Mutex::new(Vec::<Vec<i16>>::new()));
-        let pcms_bg = Arc::clone(&recorded_pcms);
-
-        let (base_url, stop_srv, _srv) = spawn_mock_asr_server(move |req| {
-            let pcm = decode_wav_pcm_from_request(&req.body);
-            let idx = {
-                let mut g = pcms_bg.lock().unwrap();
-                g.push(pcm);
-                g.len()
-            };
-            MockHttpResponse::json(200, dashscope_ok_json(&format!("段-{idx}")))
-        })
-        .await;
-
-        let actor = AsrActor::new(
-            AsrSessionConfig {
-                base_url,
-                api_key: "k".into(),
-                model: "m".into(),
-            },
-            Arc::new(AtomicU64::new(0)),
-        )
-        .unwrap();
-
-        let (in_tx, in_rx) = mpsc::channel(16);
-        let (_ctx_tx, ctx_rx) = mpsc::channel(8);
-        let (ev_tx, mut ev_rx) = mpsc::channel(16);
-        let handle = tokio::spawn(actor.run(in_rx, ctx_rx, ev_tx, CancellationToken::new()));
-
-        // Segment 1: 4000 samples with unique sequential values [0..4000); split_tail_samples = 1000.
-        // Expected seg-1 payload: [0..3000), carried over to seg-2: [3000..4000).
-        let seg1_samples: Vec<i16> = (0..4_000).map(|i| i as i16).collect();
-        in_tx.send(AsrInput::SpeechStart { start_ms: 0 }).await.unwrap();
-        in_tx
-            .send(AsrInput::AudioChunk {
-                pcm_s16le: seg1_samples,
-                ts_ms: 250,
-            })
-            .await
-            .unwrap();
-        in_tx
-            .send(AsrInput::SpeechEnd {
-                end_ms: 187,
-                trim_tail_samples: 0,
-                split_tail_samples: 1_000,
-            })
-            .await
-            .unwrap();
-
-        // Segment 2: receives carried [3000..4000) + new [4000..5500), trim_tail_samples = 500 -> [3000..5000).
-        let seg2_new: Vec<i16> = (4_000..5_500).map(|i| i as i16).collect();
-        in_tx.send(AsrInput::SpeechStart { start_ms: 187 }).await.unwrap();
-        in_tx
-            .send(AsrInput::AudioChunk {
-                pcm_s16le: seg2_new,
-                ts_ms: 343,
-            })
-            .await
-            .unwrap();
-        in_tx
-            .send(AsrInput::SpeechEnd {
-                end_ms: 312,
-                trim_tail_samples: 500,
-                split_tail_samples: 0,
-            })
-            .await
-            .unwrap();
-
-        // Segment 3: < 1600 samples after trim -> skipped (no HTTP POST, does not block).
-        in_tx.send(AsrInput::SpeechStart { start_ms: 400 }).await.unwrap();
-        in_tx
-            .send(AsrInput::AudioChunk {
-                pcm_s16le: vec![9; 1_000],
-                ts_ms: 462,
-            })
-            .await
-            .unwrap();
-        in_tx
-            .send(AsrInput::SpeechEnd {
-                end_ms: 462,
-                trim_tail_samples: 200,
-                split_tail_samples: 0,
-            })
-            .await
-            .unwrap();
-
-        drop(in_tx);
-
-        let mut finals = Vec::new();
-        while let Some(ev) = ev_rx.recv().await {
-            finals.push(ev);
-        }
-        handle.await.unwrap();
-        stop_srv.cancel();
-
-        assert_eq!(finals.len(), 2);
-        let mut pcms = recorded_pcms.lock().unwrap().clone();
-        // Sort by first sample since both final tasks ran concurrently on Semaphore(3).
-        pcms.sort_by_key(|v| v[0]);
-        assert_eq!(pcms.len(), 2);
-        assert_eq!(pcms[0], (0..3_000).map(|i| i as i16).collect::<Vec<i16>>());
-        assert_eq!(
-            pcms[1],
-            (3_000..5_000).map(|i| i as i16).collect::<Vec<i16>>()
-        );
-    }
-
-    #[tokio::test]
-    async fn rate_limit_429_sets_shared_cooldown_and_gates_interim() {
-        let hit_count = Arc::new(AtomicUsize::new(0));
-        let hit_bg = Arc::clone(&hit_count);
-
-        let (base_url, stop_srv, _srv) = spawn_mock_asr_server(move |_req| {
-            hit_bg.fetch_add(1, Ordering::SeqCst);
-            MockHttpResponse::json(429, r#"{"code":"Throttling","message":"rate limited"}"#)
-                .with_header("Retry-After", "2")
-        })
-        .await;
-
-        let cooldown = Arc::new(AtomicU64::new(0));
-        let actor = AsrActor::new(
-            AsrSessionConfig {
-                base_url,
-                api_key: "k".into(),
-                model: "m".into(),
-            },
-            Arc::clone(&cooldown),
-        )
-        .unwrap();
-
-        let (in_tx, in_rx) = mpsc::channel(16);
-        let (_ctx_tx, ctx_rx) = mpsc::channel(8);
-        let (ev_tx, _ev_rx) = mpsc::channel(16);
-        let cancel = CancellationToken::new();
-        let handle = tokio::spawn(actor.run(in_rx, ctx_rx, ev_tx, cancel.clone()));
-
-        in_tx.send(AsrInput::SpeechStart { start_ms: 0 }).await.unwrap();
-        // Trigger first interim -> receives 429 with Retry-After: 2.
-        in_tx
-            .send(AsrInput::AudioChunk {
-                pcm_s16le: vec![7; 16_000],
-                ts_ms: 1000,
-            })
-            .await
-            .unwrap();
-        tokio::time::sleep(Duration::from_millis(80)).await;
-
-        assert!(
-            cooldown.load(Ordering::Acquire) > now_epoch_ms(),
-            "shared 429 cooldown deadline must be set in the future"
-        );
-
-        // Push another 2000 ms of audio during cooldown -> MUST NOT fire interim!
-        in_tx
-            .send(AsrInput::AudioChunk {
-                pcm_s16le: vec![7; 32_000],
-                ts_ms: 3000,
-            })
-            .await
-            .unwrap();
-        tokio::time::sleep(Duration::from_millis(80)).await;
-
-        assert!(
-            hit_count.load(Ordering::SeqCst) == 1,
-            "interim must be suppressed during shared 429 cooldown"
-        );
-
-        cancel.cancel();
-        handle.await.unwrap();
-        stop_srv.cancel();
+        let uri = encode_wav_data_uri(&pcm);
+        let b64 = uri.strip_prefix("data:audio/wav;base64,").expect("prefix");
+        assert_eq!(b64, encode_audio_base64(&wav));
+        let decoded = BASE64_STANDARD.decode(b64).expect("valid base64");
+        assert_eq!(decoded, wav);
     }
 
     #[test]
-    fn adaptive_interim_step_tiers_without_rtt_penalty() {
-        // < 5 s -> 600 ms
-        assert_eq!(interim_step_threshold_ms(0), 600);
-        assert_eq!(interim_step_threshold_ms(1_000), 600);
-        assert_eq!(interim_step_threshold_ms(4_999), 600);
-        // 5 - 12 s -> 1100 ms
-        assert_eq!(interim_step_threshold_ms(5_000), 1_100);
-        assert_eq!(interim_step_threshold_ms(10_000), 1_100);
-        assert_eq!(interim_step_threshold_ms(12_000), 1_100);
-        // > 12 s -> 1800 ms
-        assert_eq!(interim_step_threshold_ms(12_001), 1_800);
-        assert_eq!(interim_step_threshold_ms(18_000), 1_800);
-    }
-
-    #[tokio::test]
-    async fn slow_rtt_interim_triggers_next_step_immediately_without_1_5x_penalty() {
-        let req_count = Arc::new(AtomicUsize::new(0));
-        let count_bg = Arc::clone(&req_count);
-
-        let (base_url, stop_srv, _srv) = spawn_mock_asr_server(move |_req| {
-            let n = count_bg.fetch_add(1, Ordering::SeqCst) + 1;
-            // First interim takes 500 ms (old 1.5x RTT guard would demand 750 ms > 650 ms!).
-            let delay = if n == 1 {
-                Duration::from_millis(500)
-            } else {
-                Duration::ZERO
-            };
-            MockHttpResponse::json(200, dashscope_ok_json(&format!("无罚时-{n}")))
-                .with_delay(delay)
-        })
-        .await;
-
-        let actor = AsrActor::new(
-            AsrSessionConfig {
-                base_url,
-                api_key: "k".into(),
-                model: "m".into(),
-            },
-            Arc::new(AtomicU64::new(0)),
-        )
-        .unwrap();
-
-        let (in_tx, in_rx) = mpsc::channel(16);
-        let (_ctx_tx, ctx_rx) = mpsc::channel(8);
-        let (ev_tx, mut ev_rx) = mpsc::channel(16);
-        let cancel = CancellationToken::new();
-        let handle = tokio::spawn(actor.run(in_rx, ctx_rx, ev_tx, cancel.clone()));
-
-        in_tx.send(AsrInput::SpeechStart { start_ms: 0 }).await.unwrap();
-        // 650 ms >= 600 ms -> fires interim #1 (500 ms RTT).
-        in_tx
-            .send(AsrInput::AudioChunk {
-                pcm_s16le: vec![50; 10_400],
-                ts_ms: 650,
-            })
-            .await
-            .unwrap();
-        // Push another 650 ms while interim #1 is in flight (650 ms >= 600 ms, yet < 1.5 * 500 ms = 750 ms).
-        in_tx
-            .send(AsrInput::AudioChunk {
-                pcm_s16le: vec![50; 10_400],
-                ts_ms: 1300,
-            })
-            .await
-            .unwrap();
-
-        let ev1 = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
+    fn url_builders_proxy_policy_and_api_key_redaction() {
         assert_eq!(
-            ev1,
-            AsrEvent::Interim {
-                segment_id: "seg-000001".into(),
-                revision: 0,
-                text: "无罚时-1".into(),
-            }
+            build_asr_endpoint_url("https://ai.ctaigw.cn"),
+            "https://ai.ctaigw.cn/v1/services/aigc/multimodal-generation/generation"
+        );
+        assert_eq!(
+            build_asr_endpoint_url("https://ai.ctaigw.cn/v1/"),
+            "https://ai.ctaigw.cn/v1/services/aigc/multimodal-generation/generation"
+        );
+        assert_eq!(
+            build_warmup_url("https://ai.ctaigw.cn/v1/services"),
+            "https://ai.ctaigw.cn/"
+        );
+        assert_eq!(
+            build_warmup_url("http://127.0.0.1:8080/v1"),
+            "http://127.0.0.1:8080/"
         );
 
-        // Must immediately fire interim #2 upon interim #1 completion without waiting for 750 ms!
-        let ev2 = tokio::time::timeout(Duration::from_secs(1), ev_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        // Loopback never uses explicit proxy even if env vars are set.
+        let with_proxy = |k: &str| match k {
+            "HTTPS_PROXY" | "HTTP_PROXY" | "ALL_PROXY" => Some("http://proxy.local:8888".into()),
+            _ => None,
+        };
         assert_eq!(
-            ev2,
-            AsrEvent::Interim {
-                segment_id: "seg-000001".into(),
-                revision: 0,
-                text: "无罚时-2".into(),
-            }
+            resolve_explicit_proxy_with("http://127.0.0.1:18080", with_proxy),
+            None
         );
-
-        cancel.cancel();
-        handle.await.unwrap();
-        stop_srv.cancel();
-    }
-
-    #[test]
-    fn direct_http1_proxy_resolution_and_warmup_url() {
-        // No env vars -> None (triggers .no_proxy() bypassing macOS system proxy).
+        assert_eq!(
+            resolve_explicit_proxy_with("https://localhost:8443", with_proxy),
+            None
+        );
+        assert_eq!(
+            resolve_explicit_proxy_with("https://ai.ctaigw.cn", with_proxy).as_deref(),
+            Some("http://proxy.local:8888")
+        );
         assert_eq!(
             resolve_explicit_proxy_with("https://ai.ctaigw.cn", |_| None),
             None
         );
-        // Blank env var -> None.
+
+        let cfg = AsrSessionConfig {
+            base_url: "https://ai.ctaigw.cn".into(),
+            api_key: "sk-super-secret-key-9999".into(),
+            model: DEFAULT_CLOUD_ASR_MODEL.into(),
+        };
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("sk-super-secret-key-9999"));
+        assert!(dbg.contains("<redacted>"));
+    }
+
+    #[test]
+    fn parse_asr_transcript_supports_all_gateway_schemas() {
+        // 1. Standard DashScope output.choices
+        let s1 = r#"{"output":{"choices":[{"message":{"content":[{"text":"佢哋唔系"},{"text":"咁讲嘅"}]}}]}}"#;
         assert_eq!(
-            resolve_explicit_proxy_with("https://ai.ctaigw.cn", |_| Some("   ".into())),
-            None
-        );
-        // Loopback ignores explicit proxy env vars.
-        assert_eq!(
-            resolve_explicit_proxy_with("http://127.0.0.1:8080", |_| {
-                Some("http://proxy.corp:8080".into())
-            }),
-            None
-        );
-        assert_eq!(
-            resolve_explicit_proxy_with("https://localhost:8443", |_| {
-                Some("http://proxy.corp:8080".into())
-            }),
-            None
-        );
-        // HTTPS prefers HTTPS_PROXY -> https_proxy -> ALL_PROXY -> all_proxy.
-        assert_eq!(
-            resolve_explicit_proxy_with("https://ai.ctaigw.cn", |k| match k {
-                "HTTPS_PROXY" => Some("http://127.0.0.1:7890".into()),
-                "ALL_PROXY" => Some("socks5://127.0.0.1:1080".into()),
-                _ => None,
-            }),
-            Some("http://127.0.0.1:7890".into())
-        );
-        assert_eq!(
-            resolve_explicit_proxy_with("https://ai.ctaigw.cn", |k| match k {
-                "all_proxy" => Some("http://127.0.0.1:7891".into()),
-                _ => None,
-            }),
-            Some("http://127.0.0.1:7891".into())
-        );
-        // HTTP checks HTTP_PROXY -> http_proxy -> ALL_PROXY -> all_proxy.
-        assert_eq!(
-            resolve_explicit_proxy_with("http://gateway.example.com", |k| match k {
-                "http_proxy" => Some("http://proxy.internal:3128".into()),
-                _ => None,
-            }),
-            Some("http://proxy.internal:3128".into())
+            parse_asr_transcript(s1).unwrap().as_deref(),
+            Some("佢哋唔系咁讲嘅")
         );
 
+        // 2. output.text
+        let s2 = r#"{"output":{"text":"  今天看一个技术视频  "}}"#;
         assert_eq!(
-            build_warmup_url("https://ai.ctaigw.cn"),
-            "https://ai.ctaigw.cn/"
+            parse_asr_transcript(s2).unwrap().as_deref(),
+            Some("今天看一个技术视频")
+        );
+
+        // 3. output.sentence.text
+        let s3 = r#"{"output":{"sentence":{"text":"SQLite performance"}}}"#;
+        assert_eq!(
+            parse_asr_transcript(s3).unwrap().as_deref(),
+            Some("SQLite performance")
+        );
+
+        // 4. Top-level text & sentence.text
+        assert_eq!(
+            parse_asr_transcript(r#"{"text":"top text"}"#)
+                .unwrap()
+                .as_deref(),
+            Some("top text")
         );
         assert_eq!(
-            build_warmup_url("https://ai.ctaigw.cn/v1/"),
-            "https://ai.ctaigw.cn/"
+            parse_asr_transcript(r#"{"sentence":{"text":"top sentence"}}"#)
+                .unwrap()
+                .as_deref(),
+            Some("top sentence")
         );
-        assert_eq!(
-            build_warmup_url("http://127.0.0.1:9000/openai/v1"),
-            "http://127.0.0.1:9000/"
+
+        // 5. Silent choices -> empty transcript
+        let s5 = r#"{"output":{"choices":[{"message":{"content":[]}}]}}"#;
+        assert_eq!(parse_asr_transcript(s5).unwrap().as_deref(), Some(""));
+
+        // 6. Wrapped error payload -> None
+        let s6 = r#"{"code":"InvalidParameter","message":"bad audio","output":{}}"#;
+        assert_eq!(parse_asr_transcript(s6).unwrap(), None);
+    }
+
+    #[test]
+    fn midpoint_valley_split_and_interim_step_thresholds() {
+        // Construct 2 s of loud audio with a 100 ms silent valley centered at 1.1 s (sample 17600).
+        let mut pcm = vec![10_000i16; 32_000];
+        for s in &mut pcm[16_800..18_400] {
+            *s = 0;
+        }
+        let split = find_midpoint_valley_split(&pcm);
+        assert!(
+            (16_800..=18_400).contains(&split),
+            "expected split inside quiet valley 16800..=18400, got {split}"
         );
+
+        // Adaptive interim stepping (600 / 1100 / 1800 ms without 1.5*RTT penalty).
+        assert_eq!(interim_step_threshold_ms(0), 600);
+        assert_eq!(interim_step_threshold_ms(4_999), 600);
+        assert_eq!(interim_step_threshold_ms(5_000), 1_100);
+        assert_eq!(interim_step_threshold_ms(12_000), 1_100);
+        assert_eq!(interim_step_threshold_ms(12_001), 1_800);
     }
 
     #[tokio::test]
-    async fn warm_connection_sends_head_and_ignores_unreachable_errors() {
-        let seen_methods = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
-        let seen_bg = Arc::clone(&seen_methods);
+    async fn format_reqwest_error_reports_connect_timeout_and_source_chain() {
+        // 1. Connect refusal -> connect=true + source chain.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = listener.local_addr().unwrap();
+        drop(listener);
+        let client = build_direct_http1_client(&format!("http://{closed_addr}")).unwrap();
+        let err = client
+            .get(format!("http://{closed_addr}/"))
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+            .expect_err("closed port must fail");
+        let formatted = format_reqwest_error(&err);
+        assert!(formatted.contains("connect=true"), "got: {formatted}");
+        assert!(formatted.contains("<-"), "expected source chain: {formatted}");
 
-        let (base_url, stop_srv, _srv) = spawn_mock_asr_server(move |req| {
-            seen_bg
+        // 2. Hung server -> timeout=true.
+        let (base_url, _conns, stop, srv) = spawn_mock_asr_server(|_| {
+            MockHttpResponse::json(200, dashscope_ok_json("late"))
+                .with_delay(Duration::from_secs(2))
+        })
+        .await;
+        let err = client
+            .get(format!("{base_url}/"))
+            .timeout(Duration::from_millis(60))
+            .send()
+            .await
+            .expect_err("slow server must time out");
+        let formatted = format_reqwest_error(&err);
+        assert!(formatted.contains("timeout=true"), "got: {formatted}");
+        stop.cancel();
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn warm_http_connection_sends_get_root_and_reuses_keep_alive_socket() {
+        let methods = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let methods_bg = Arc::clone(&methods);
+
+        let (base_url, conn_count, stop, srv) = spawn_mock_asr_server(move |req| {
+            methods_bg
                 .lock()
                 .unwrap()
                 .push((req.method.clone(), req.path.clone()));
-            MockHttpResponse::json(405, "")
+            if req.method == "GET" {
+                MockHttpResponse::json(401, r#"{"message":"warmup auth"}"#).with_keep_alive()
+            } else {
+                MockHttpResponse::json(200, dashscope_ok_json("预热成功")).with_keep_alive()
+            }
         })
         .await;
 
-        let refiner = CloudAsrRefiner::new(
+        let refiner = CloudAsrRefiner::new_with_isolated_cooldown(
             AsrSessionConfig {
-                base_url: format!("{base_url}/v1"),
-                api_key: "k".into(),
-                model: "m".into(),
+                base_url: base_url.clone(),
+                api_key: "sk-test".into(),
+                model: DEFAULT_CLOUD_ASR_MODEL.into(),
             },
-            Arc::new(AtomicU64::new(0)),
             Arc::new(AtomicU64::new(INITIAL_HARD_CAP_MS)),
             Arc::new(AtomicBool::new(false)),
         )
         .unwrap();
 
         refiner.warm_connection().await;
-        assert_eq!(
-            seen_methods.lock().unwrap().as_slice(),
-            &[("GET".to_owned(), "/".to_owned())]
-        );
-
-        stop_srv.cancel();
-        // After server stops, warmup must ignore connection errors without blocking or panicking.
-        let closed_refiner = CloudAsrRefiner::new(
-            AsrSessionConfig {
-                base_url: "http://127.0.0.1:1".into(),
-                api_key: "k".into(),
-                model: "m".into(),
-            },
-            Arc::new(AtomicU64::new(0)),
-            Arc::new(AtomicU64::new(INITIAL_HARD_CAP_MS)),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .unwrap();
-        closed_refiner.warm_connection().await;
-    }
-
-    #[tokio::test]
-    async fn cloud_asr_refiner_parses_ctaigw_and_retries_500_with_semaphore_3() {
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let attempts_bg = Arc::clone(&attempts);
-        let in_flight = Arc::new(AtomicUsize::new(0));
-        let max_in_flight = Arc::new(AtomicUsize::new(0));
-        let in_flight_bg = Arc::clone(&in_flight);
-        let max_bg = Arc::clone(&max_in_flight);
-
-        let (base_url, stop_srv, _srv) = spawn_mock_asr_server(move |req| {
-            let cur = in_flight_bg.fetch_add(1, Ordering::SeqCst) + 1;
-            max_bg.fetch_max(cur, Ordering::SeqCst);
-
-            let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
-            assert_eq!(v["parameters"]["format"], "wav");
-            assert_eq!(v["parameters"]["sample_rate"], "16000");
-            assert_eq!(v["parameters"]["asr_options"]["enable_itn"], true);
-            assert!(v["parameters"]["asr_options"].get("language").is_none());
-
-            let n = attempts_bg.fetch_add(1, Ordering::SeqCst);
-            let resp = if n == 0 {
-                // First request hits transient 500 -> recovered on retry.
-                MockHttpResponse::json(500, r#"{"code":"InternalError","message":"busy"}"#)
-            } else {
-                // Return ctaigw output.text schema with slight delay to verify Semaphore(3).
-                MockHttpResponse::json(
-                    200,
-                    r#"{"output":{"text":"佢哋唔系咁讲嘅，呢个 App 接口要快啲优化。"}}"#,
-                )
-                .with_delay(Duration::from_millis(60))
-            };
-            in_flight_bg.fetch_sub(1, Ordering::SeqCst);
-            resp
-        })
-        .await;
-
-        let refiner = CloudAsrRefiner::with_timings(
-            AsrSessionConfig {
-                base_url,
-                api_key: "k".into(),
-                model: "qwen-audio-3.0-asr-flash".into(),
-            },
-            Arc::new(AtomicU64::new(0)),
-            Arc::new(AtomicU64::new(INITIAL_HARD_CAP_MS)),
-            Arc::new(AtomicBool::new(false)),
-            AsrTimings {
-                interim_timeout: Duration::from_secs(2),
-                final_budget: Duration::from_secs(5),
-                final_attempt_timeout: Duration::from_secs(2),
-                final_retry_backoffs_ms: [15, 30],
-                default_rate_limit_cooldown_ms: 200,
-            },
-        )
-        .unwrap();
 
         let pcm = vec![500i16; 3_200];
         let cancel = CancellationToken::new();
+        let res = refiner.refine_pcm(&pcm, "", &cancel).await;
+        assert!(matches!(res, CloudRefineResult::Ok { ref text, .. } if text == "预热成功"));
 
-        // First call recovers from 500 via retry.
-        let res = refiner.refine_pcm(&pcm, &"前".repeat(400), &cancel).await;
+        let seen = methods.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0], ("GET".to_owned(), "/".to_owned()));
         assert_eq!(
-            res,
-            CloudRefineResult::Ok {
-                text: "佢哋唔系咁讲嘅，呢个 App 接口要快啲优化。".into(),
-                payload_too_large_msg: None,
-                new_hard_cap_ms: None,
-            }
+            seen[1],
+            (
+                "POST".to_owned(),
+                "/v1/services/aigc/multimodal-generation/generation".to_owned()
+            )
+        );
+        assert_eq!(
+            conn_count.load(Ordering::SeqCst),
+            1,
+            "GET / warmup must return the socket into the HTTP/1.1 Keep-Alive pool"
         );
 
-        // Fan out 6 concurrent calls (each server response delayed 80 ms) ->
-        // Semaphore(3) forces at least 2 sequential waves (>= 140 ms wall time).
-        let batch_started = Instant::now();
-        let mut tasks = Vec::new();
-        for _ in 0..6 {
-            let r = refiner.clone();
-            let p = pcm.clone();
-            let c = cancel.clone();
-            tasks.push(tokio::spawn(async move { r.refine_pcm(&p, "", &c).await }));
-        }
-        for t in tasks {
-            let out = t.await.unwrap();
-            assert!(matches!(out, CloudRefineResult::Ok { .. }));
-        }
-        assert!(
-            batch_started.elapsed() >= Duration::from_millis(110),
-            "expected Semaphore(3) to serialize 6x60ms calls into >= 2 waves, elapsed={:?}",
-            batch_started.elapsed()
-        );
-        assert!(
-            max_in_flight.load(Ordering::SeqCst) <= CLOUD_ASR_MAX_CONCURRENCY,
-            "CloudAsrRefiner exceeded Semaphore(3): {}",
-            max_in_flight.load(Ordering::SeqCst)
-        );
-        stop_srv.cancel();
+        stop.cancel();
+        let _ = srv.await;
     }
 
     #[tokio::test]
-    async fn cloud_asr_refiner_http_413_bisects_and_halves_dynamic_hard_cap() {
-        let mut pcm = vec![8000i16; 96_000];
-        for s in &mut pcm[50_000..50_512] {
-            *s = 0;
-        }
-        let split_idx = find_midpoint_valley_split(&pcm);
+    async fn cloud_refiner_single_attempt_cap_retries_past_hung_node() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_bg = Arc::clone(&calls);
+        let captured_headers = Arc::new(Mutex::new(HashMap::<String, String>::new()));
+        let captured_body = Arc::new(Mutex::new(serde_json::Value::Null));
+        let hdr_bg = Arc::clone(&captured_headers);
+        let body_bg = Arc::clone(&captured_body);
 
-        let (base_url, stop_srv, _srv) = spawn_mock_asr_server(move |req| {
-            let chunk = decode_wav_pcm_from_request(&req.body);
-            if chunk.len() > 60_000 {
-                MockHttpResponse::json(413, r#"{"code":"PayloadTooLarge","message":"too large"}"#)
-            } else if chunk.len() == split_idx {
-                MockHttpResponse::json(200, r#"{"output":{"sentence":{"text":"上半句粤语"}}}"#)
+        let (base_url, _conns, stop, srv) = spawn_mock_asr_server(move |req| {
+            let n = calls_bg.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+                // Simulate hung gateway node on attempt 1 (exceeds per-attempt timeout).
+                MockHttpResponse::json(200, dashscope_ok_json("too late"))
+                    .with_delay(Duration::from_secs(5))
             } else {
-                MockHttpResponse::json(200, dashscope_ok_json("下半句续接"))
+                *hdr_bg.lock().unwrap() = req.headers;
+                *body_bg.lock().unwrap() =
+                    serde_json::from_slice(&req.body).unwrap_or(serde_json::Value::Null);
+                MockHttpResponse::json(200, r#"{"output":{"text":"重试命中健康节点"}}"#)
             }
         })
         .await;
 
-        let cap = Arc::new(AtomicU64::new(INITIAL_HARD_CAP_MS));
-        let refiner = CloudAsrRefiner::new(
-            AsrSessionConfig {
-                base_url,
-                api_key: "k".into(),
-                model: "m".into(),
-            },
-            Arc::new(AtomicU64::new(0)),
-            Arc::clone(&cap),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .unwrap();
-
-        let cancel = CancellationToken::new();
-        let r1 = refiner.refine_pcm(&pcm, "", &cancel).await;
-        match r1 {
-            CloudRefineResult::Ok {
-                text,
-                payload_too_large_msg,
-                new_hard_cap_ms,
-            } => {
-                assert_eq!(text, "上半句粤语下半句续接");
-                assert!(payload_too_large_msg.is_some());
-                assert_eq!(new_hard_cap_ms, Some(10_000));
-            }
-            other => panic!("expected Ok after 413 valley split, got {other:?}"),
-        }
-        assert_eq!(cap.load(Ordering::Acquire), 10_000);
-
-        let r2 = refiner.refine_pcm(&pcm, "", &cancel).await;
-        assert!(matches!(
-            r2,
-            CloudRefineResult::Ok {
-                new_hard_cap_ms: Some(6_000),
-                ..
-            }
-        ));
-        assert_eq!(cap.load(Ordering::Acquire), 6_000);
-
-        // Already at 6000 ms floor -> no further reduction.
-        let r3 = refiner.refine_pcm(&pcm, "", &cancel).await;
-        assert!(matches!(
-            r3,
-            CloudRefineResult::Ok {
-                new_hard_cap_ms: None,
-                ..
-            }
-        ));
-        assert_eq!(cap.load(Ordering::Acquire), 6_000);
-
-        stop_srv.cancel();
-    }
-
-    #[tokio::test]
-    async fn cloud_asr_refiner_atomic_single_report_on_401_and_429_cooldown_and_short_skip() {
-        let hit_count = Arc::new(AtomicUsize::new(0));
-        let hit_bg = Arc::clone(&hit_count);
-
-        let (base_url, stop_srv, _srv) = spawn_mock_asr_server(move |_req| {
-            hit_bg.fetch_add(1, Ordering::SeqCst);
-            MockHttpResponse::json(401, r#"{"code":"InvalidApiKey","message":"unauthorized"}"#)
-                .with_delay(Duration::from_millis(40))
-        })
-        .await;
-
-        let cooldown = Arc::new(AtomicU64::new(0));
-        let paused = Arc::new(AtomicBool::new(false));
-        let refiner = CloudAsrRefiner::new(
-            AsrSessionConfig {
-                base_url,
-                api_key: "bad-key".into(),
-                model: "m".into(),
-            },
-            Arc::clone(&cooldown),
-            Arc::new(AtomicU64::new(INITIAL_HARD_CAP_MS)),
-            Arc::clone(&paused),
-        )
-        .unwrap();
-
-        let cancel = CancellationToken::new();
-
-        // Short audio (< 1600 samples) skips HTTP cleanly.
-        let short_res = refiner.refine_pcm(&vec![10; 800], "", &cancel).await;
-        assert!(matches!(short_res, CloudRefineResult::Fallback { .. }));
-        assert_eq!(hit_count.load(Ordering::SeqCst), 0);
-
-        // Active 429 cooldown skips HTTP cleanly.
-        record_cooldown(&cooldown, 5_000);
-        let cd_res = refiner.refine_pcm(&vec![10; 3_200], "", &cancel).await;
-        assert_eq!(
-            cd_res,
-            CloudRefineResult::Fallback {
-                reason: "rate_limit_cooldown_active".into(),
-            }
-        );
-        assert_eq!(hit_count.load(Ordering::SeqCst), 0);
-        cooldown.store(0, Ordering::Release);
-
-        // Cancelled token returns Cancelled immediately.
-        let cancelled = CancellationToken::new();
-        cancelled.cancel();
-        assert_eq!(
-            refiner.refine_pcm(&vec![10; 3_200], "", &cancelled).await,
-            CloudRefineResult::Cancelled
-        );
-
-        // 3 concurrent calls hitting 401 -> EXACTLY 1 FatalConfig, others Fallback, paused=true!
-        let pcm = vec![10i16; 3_200];
-        let mut tasks = Vec::new();
-        for _ in 0..3 {
-            let r = refiner.clone();
-            let p = pcm.clone();
-            let c = cancel.clone();
-            tasks.push(tokio::spawn(async move { r.refine_pcm(&p, "", &c).await }));
-        }
-        let mut fatal_count = 0usize;
-        let mut fallback_count = 0usize;
-        for t in tasks {
-            match t.await.unwrap() {
-                CloudRefineResult::FatalConfig { code, .. } => {
-                    assert_eq!(code, ERR_ASR_AUTH_FAILED);
-                    fatal_count += 1;
-                }
-                CloudRefineResult::Fallback { reason } => {
-                    assert_eq!(reason, "cloud_asr_paused");
-                    fallback_count += 1;
-                }
-                other => panic!("unexpected result on 401: {other:?}"),
-            }
-        }
-        assert_eq!(fatal_count, 1, "must emit FatalConfig exactly once across concurrent calls");
-        assert_eq!(fallback_count, 2);
-        assert!(refiner.is_paused());
-
-        // Subsequent call after pause must NOT touch HTTP at all.
-        let hits_before = hit_count.load(Ordering::SeqCst);
-        let after_pause = refiner.refine_pcm(&pcm, "", &cancel).await;
-        assert_eq!(
-            after_pause,
-            CloudRefineResult::Fallback {
-                reason: "cloud_asr_paused".into(),
-            }
-        );
-        assert_eq!(hit_count.load(Ordering::SeqCst), hits_before);
-
-        stop_srv.cancel();
-    }
-
-    #[tokio::test]
-    async fn context_update_prepends_system_message_and_caps_length() {
-        let seen_messages = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
-        let seen_bg = Arc::clone(&seen_messages);
-
-        let (base_url, stop_srv, _srv) = spawn_mock_asr_server(move |req| {
-            let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
-            seen_bg
-                .lock()
-                .unwrap()
-                .push(v["input"]["messages"].clone());
-            MockHttpResponse::json(200, dashscope_ok_json("Emacs 音频测试"))
-        })
-        .await;
-
-        let actor = AsrActor::new(
-            AsrSessionConfig {
-                base_url,
-                api_key: "k".into(),
-                model: "m".into(),
-            },
-            Arc::new(AtomicU64::new(0)),
-        )
-        .unwrap();
-
-        let (in_tx, in_rx) = mpsc::channel(16);
-        let (ctx_tx, ctx_rx) = mpsc::channel(8);
-        let (ev_tx, mut ev_rx) = mpsc::channel(16);
-        let handle = tokio::spawn(actor.run(in_rx, ctx_rx, ev_tx, CancellationToken::new()));
-
-        let long_ctx = "粤".repeat(400);
-        ctx_tx
-            .send(AsrContextUpdate {
-                recent_texts: vec![long_ctx],
-            })
-            .await
-            .unwrap();
-        // Give actor a brief moment to process context update before SpeechEnd.
-        tokio::time::sleep(Duration::from_millis(20)).await;
-
-        in_tx.send(AsrInput::SpeechStart { start_ms: 0 }).await.unwrap();
-        in_tx
-            .send(AsrInput::AudioChunk {
-                pcm_s16le: vec![11; 3_200],
-                ts_ms: 200,
-            })
-            .await
-            .unwrap();
-        in_tx
-            .send(AsrInput::SpeechEnd {
-                end_ms: 200,
-                trim_tail_samples: 0,
-                split_tail_samples: 0,
-            })
-            .await
-            .unwrap();
-        drop(in_tx);
-
-        let _ = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        handle.await.unwrap();
-        stop_srv.cancel();
-
-        let msgs = seen_messages.lock().unwrap();
-        assert_eq!(msgs.len(), 1);
-        let arr = msgs[0].as_array().unwrap();
-        assert_eq!(arr.len(), 2);
-        assert_eq!(arr[0]["role"], "system");
-        let sys_text = arr[0]["content"][0]["text"].as_str().unwrap();
-        assert_eq!(sys_text.chars().count(), MAX_CONTEXT_BIAS_CHARS);
-        assert_eq!(arr[1]["role"], "user");
-    }
-
-    #[test]
-    fn ctaigw_output_text_and_sentence_schema_parses_correctly() {
-        let ctaigw_body = r#"{
-            "sentence":{"sentence_id":1,"begin_time":120,"end_time":6840,"text":"测试实时语音转写。","sentence_end":true},
-            "text":"测试实时语音转写。",
-            "request_id":"7047f3cb-cf54-9e1b-976e-2f6c7c5ae91b",
-            "output":{
-                "sentence":{"sentence_id":1,"text":"测试实时语音转写。"},
-                "text":"测试实时语音转写。",
-                "request_id":"7047f3cb-cf54-9e1b-976e-2f6c7c5ae91b"
-            },
-            "usage":{"duration":7}
-        }"#;
-        assert_eq!(
-            parse_asr_transcript(ctaigw_body).unwrap().as_deref(),
-            Some("测试实时语音转写。")
-        );
-
-        let sentence_only = r#"{"output":{"sentence":{"text":"佢哋唔系咁讲嘅"}}}"#;
-        assert_eq!(
-            parse_asr_transcript(sentence_only).unwrap().as_deref(),
-            Some("佢哋唔系咁讲嘅")
-        );
-
-        let standard_choices = dashscope_ok_json("standard choices");
-        assert_eq!(
-            parse_asr_transcript(&standard_choices).unwrap().as_deref(),
-            Some("standard choices")
-        );
-
-        let silence_empty = r#"{"output":{"text":""}}"#;
-        assert_eq!(parse_asr_transcript(silence_empty).unwrap().as_deref(), Some(""));
-    }
-
-    #[tokio::test]
-    async fn final_retry_recovers_from_hanging_first_attempt_within_budget() {
-        // Bug #17: verify default per-attempt timeout cap is strictly 7 s inside 15 s budget.
-        assert_eq!(CLOUD_ASR_SINGLE_ATTEMPT_TIMEOUT, Duration::from_secs(7));
-        let default_timings = AsrTimings::default();
-        assert_eq!(default_timings.final_budget, Duration::from_secs(15));
-        assert_eq!(default_timings.final_attempt_timeout, Duration::from_secs(7));
-
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let attempts_bg = Arc::clone(&attempts);
-
-        let (base_url, stop_srv, _srv) = spawn_mock_asr_server(move |_req| {
-            let n = attempts_bg.fetch_add(1, Ordering::SeqCst);
-            if n == 0 {
-                // Attempt 1 hangs far past single-attempt timeout (220 ms) and past total budget (750 ms).
-                MockHttpResponse::json(200, dashscope_ok_json("挂起迟到节点"))
-                    .with_delay(Duration::from_millis(900))
-            } else {
-                // Attempt 2 lands on a healthy node and responds quickly.
-                MockHttpResponse::json(200, dashscope_ok_json("首轮挂起重试恢复成功"))
-                    .with_delay(Duration::from_millis(15))
-            }
-        })
-        .await;
-
+        let timings = AsrTimings {
+            interim_timeout: Duration::from_secs(2),
+            final_budget: Duration::from_millis(1_500),
+            final_attempt_timeout: Duration::from_millis(180),
+            final_retry_backoffs_ms: [20, 40],
+            default_rate_limit_cooldown_ms: 500,
+        };
         let refiner = CloudAsrRefiner::with_timings(
             AsrSessionConfig {
                 base_url,
-                api_key: "k".into(),
-                model: "qwen-audio-3.0-asr-flash".into(),
+                api_key: "sk-key-123".into(),
+                model: DEFAULT_CLOUD_ASR_MODEL.into(),
             },
             Arc::new(AtomicU64::new(0)),
             Arc::new(AtomicU64::new(INITIAL_HARD_CAP_MS)),
             Arc::new(AtomicBool::new(false)),
-            AsrTimings {
-                interim_timeout: Duration::from_secs(2),
-                final_budget: Duration::from_millis(750),
-                final_attempt_timeout: Duration::from_millis(220),
-                final_retry_backoffs_ms: [20, 40],
-                default_rate_limit_cooldown_ms: 200,
-            },
+            timings,
         )
         .unwrap();
 
         let started = Instant::now();
         let res = refiner
-            .refine_pcm_for_segment("seg-000017", &vec![123i16; 3_200], "", &CancellationToken::new())
+            .refine_pcm_for_segment(
+                "seg-000001",
+                &vec![400i16; 3_200],
+                "前文高精上下文",
+                &CancellationToken::new(),
+            )
             .await;
+        let elapsed = started.elapsed();
 
-        assert_eq!(
-            res,
-            CloudRefineResult::Ok {
-                text: "首轮挂起重试恢复成功".into(),
-                payload_too_large_msg: None,
-                new_hard_cap_ms: None,
-            }
-        );
-        assert_eq!(attempts.load(Ordering::SeqCst), 2);
         assert!(
-            started.elapsed() < Duration::from_millis(700),
-            "retry should finish inside total budget without hanging for attempt 1"
+            matches!(res, CloudRefineResult::Ok { ref text, .. } if text == "重试命中健康节点"),
+            "unexpected outcome: {res:?}"
         );
-        stop_srv.cancel();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(
+            elapsed < Duration::from_millis(900),
+            "retry should bypass hung node well within budget, took {elapsed:?}"
+        );
+
+        // Verify wire headers and request JSON contract (no language key, enable_itn=true).
+        let hdrs = captured_headers.lock().unwrap();
+        assert_eq!(
+            hdrs.get("x-dashscope-sse").map(String::as_str),
+            Some("disable")
+        );
+        assert_eq!(
+            hdrs.get("authorization").map(String::as_str),
+            Some("Bearer sk-key-123")
+        );
+        let body = captured_body.lock().unwrap();
+        assert_eq!(body["model"], DEFAULT_CLOUD_ASR_MODEL);
+        assert_eq!(body["parameters"]["format"], "wav");
+        assert_eq!(body["parameters"]["sample_rate"], "16000");
+        assert_eq!(body["parameters"]["asr_options"]["enable_itn"], true);
+        assert!(body["parameters"]["asr_options"].get("language").is_none());
+        assert_eq!(body["input"]["messages"][0]["role"], "system");
+        assert_eq!(
+            body["input"]["messages"][0]["content"][0]["text"],
+            "前文高精上下文"
+        );
+
+        stop.cancel();
+        let _ = srv.await;
     }
 
     #[tokio::test]
-    async fn isolated_asr_cooldown_is_unaffected_by_external_corrector_429() {
-        let (base_url, stop_srv, _srv) = spawn_mock_asr_server(move |_req| {
-            MockHttpResponse::json(200, r#"{"output":{"text":"独立冷却不受影响。"}}"#)
+    async fn cloud_refiner_http_413_bisects_valley_and_halves_hard_cap() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_bg = Arc::clone(&calls);
+
+        let (base_url, _conns, stop, srv) = spawn_mock_asr_server(move |_| {
+            let n = calls_bg.fetch_add(1, Ordering::SeqCst) + 1;
+            match n {
+                1 => MockHttpResponse::json(413, r#"{"message":"payload too large"}"#),
+                2 => MockHttpResponse::json(200, dashscope_ok_json("Hello")),
+                3 => MockHttpResponse::json(200, dashscope_ok_json("World")),
+                _ => MockHttpResponse::json(500, "unexpected"),
+            }
         })
         .await;
 
-        // Simulate D4 DeepSeek tripping its own 429 cooldown atomic.
-        let corrector_cooldown = Arc::new(AtomicU64::new(0));
-        record_cooldown(&corrector_cooldown, 10_000);
-        assert!(is_in_cooldown(&corrector_cooldown));
-
-        // CloudAsrRefiner with isolated cooldown must NOT be blocked by D4's cooldown!
+        let hard_cap = Arc::new(AtomicU64::new(INITIAL_HARD_CAP_MS));
         let refiner = CloudAsrRefiner::new_with_isolated_cooldown(
             AsrSessionConfig {
                 base_url,
-                api_key: "k".into(),
-                model: "qwen-audio-3.0-asr-flash".into(),
+                api_key: "sk-test".into(),
+                model: DEFAULT_CLOUD_ASR_MODEL.into(),
             },
-            Arc::new(AtomicU64::new(INITIAL_HARD_CAP_MS)),
+            Arc::clone(&hard_cap),
             Arc::new(AtomicBool::new(false)),
         )
         .unwrap();
-        assert!(!is_in_cooldown(&refiner.cooldown_until_ms()));
 
         let res = refiner
-            .refine_pcm_for_segment("seg-000018", &vec![321i16; 3_200], "", &CancellationToken::new())
+            .refine_pcm(&vec![250i16; 16_000], "", &CancellationToken::new())
             .await;
-        assert_eq!(
-            res,
+        match res {
             CloudRefineResult::Ok {
-                text: "独立冷却不受影响。".into(),
-                payload_too_large_msg: None,
-                new_hard_cap_ms: None,
+                text,
+                payload_too_large_msg,
+                new_hard_cap_ms,
+            } => {
+                assert_eq!(text, "Hello World");
+                assert!(payload_too_large_msg.is_some());
+                assert_eq!(new_hard_cap_ms, Some(MIN_HARD_CAP_MS));
             }
-        );
-        stop_srv.cancel();
+            other => panic!("expected Ok after 413 split, got {other:?}"),
+        }
+        assert_eq!(hard_cap.load(Ordering::Acquire), MIN_HARD_CAP_MS);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        stop.cancel();
+        let _ = srv.await;
     }
 
     #[tokio::test]
-    async fn format_reqwest_error_exposes_timeout_connect_and_source_chain() {
-        // 1) Real connect failure (port 1 refused) -> connect=true + source chain.
-        let client = build_direct_http1_client("http://127.0.0.1:1").unwrap();
-        let conn_err = client
-            .get("http://127.0.0.1:1/")
-            .timeout(Duration::from_secs(2))
-            .send()
-            .await
-            .expect_err("connection to port 1 must fail");
-        let conn_fmt = format_reqwest_error(&conn_err);
-        assert!(conn_fmt.contains("timeout=false"), "conn_fmt={conn_fmt}");
-        assert!(conn_fmt.contains("connect=true"), "conn_fmt={conn_fmt}");
-        assert!(conn_fmt.contains("body=false"), "conn_fmt={conn_fmt}");
-        assert!(conn_fmt.contains("decode=false"), "conn_fmt={conn_fmt}");
-        assert!(conn_fmt.contains(" <- "), "must include Error::source() chain: {conn_fmt}");
-
-        // 2) Real timeout failure through CloudAsrRefiner -> Fallback reason carries segment_id,
-        //    attempt, elapsed_ms, timeout=true, and source chain!
-        let (base_url, stop_srv, _srv) = spawn_mock_asr_server(move |_req| {
-            MockHttpResponse::json(200, dashscope_ok_json("too slow"))
-                .with_delay(Duration::from_millis(400))
+    async fn cloud_refiner_429_cooldown_and_concurrent_401_single_circuit_breaker() {
+        // Part A: 429 cooldown with Retry-After and retry recovery.
+        let calls_429 = Arc::new(AtomicUsize::new(0));
+        let c429_bg = Arc::clone(&calls_429);
+        let (base_429, _conns, stop_429, srv_429) = spawn_mock_asr_server(move |_| {
+            let n = c429_bg.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+                MockHttpResponse::json(429, r#"{"message":"rate limited"}"#)
+                    .with_header("Retry-After", "0.1")
+            } else {
+                MockHttpResponse::json(200, r#"{"output":{"sentence":{"text":"限流后恢复"}}}"#)
+            }
         })
         .await;
 
-        let refiner = CloudAsrRefiner::with_timings(
+        let refiner_429 = CloudAsrRefiner::new_with_isolated_cooldown(
             AsrSessionConfig {
-                base_url,
-                api_key: "k".into(),
-                model: "m".into(),
+                base_url: base_429,
+                api_key: "sk-test".into(),
+                model: DEFAULT_CLOUD_ASR_MODEL.into(),
             },
-            Arc::new(AtomicU64::new(0)),
             Arc::new(AtomicU64::new(INITIAL_HARD_CAP_MS)),
             Arc::new(AtomicBool::new(false)),
-            AsrTimings {
-                interim_timeout: Duration::from_millis(80),
-                final_budget: Duration::from_millis(220),
-                final_attempt_timeout: Duration::from_millis(80),
-                final_retry_backoffs_ms: [10, 10],
-                default_rate_limit_cooldown_ms: 200,
+        )
+        .unwrap();
+        let r = refiner_429
+            .refine_pcm(&vec![100i16; 3_200], "", &CancellationToken::new())
+            .await;
+        assert!(matches!(r, CloudRefineResult::Ok { ref text, .. } if text == "限流后恢复"));
+        assert!(refiner_429.cooldown_until_ms().load(Ordering::Acquire) > 0);
+        stop_429.cancel();
+        let _ = srv_429.await;
+
+        // Part B: 3 concurrent 401 calls -> exactly 1 FatalConfig, 2 Fallback, paused=true.
+        let (base_401, _conns, stop_401, srv_401) = spawn_mock_asr_server(|_| {
+            MockHttpResponse::json(401, r#"{"code":"InvalidApiKey","message":"bad key"}"#)
+                .with_delay(Duration::from_millis(30))
+        })
+        .await;
+        let paused = Arc::new(AtomicBool::new(false));
+        let refiner_401 = CloudAsrRefiner::new_with_isolated_cooldown(
+            AsrSessionConfig {
+                base_url: base_401,
+                api_key: "sk-bad".into(),
+                model: DEFAULT_CLOUD_ASR_MODEL.into(),
             },
+            Arc::new(AtomicU64::new(INITIAL_HARD_CAP_MS)),
+            Arc::clone(&paused),
         )
         .unwrap();
 
-        let res = refiner
-            .refine_pcm_for_segment("seg-000019", &vec![100i16; 3_200], "", &CancellationToken::new())
-            .await;
-        match res {
-            CloudRefineResult::Fallback { reason } => {
-                assert!(reason.contains("segment_id=seg-000019"), "reason={reason}");
-                assert!(reason.contains("attempt="), "reason={reason}");
-                assert!(reason.contains("elapsed_ms="), "reason={reason}");
-                assert!(reason.contains("timeout=true"), "reason={reason}");
-                assert!(reason.contains(" <- "), "reason={reason}");
-            }
-            other => panic!("expected Fallback with rich timeout diagnostics, got {other:?}"),
+        let mut handles = Vec::new();
+        for _ in 0..3 {
+            let rf = refiner_401.clone();
+            handles.push(tokio::spawn(async move {
+                rf.refine_pcm(&vec![100i16; 3_200], "", &CancellationToken::new())
+                    .await
+            }));
         }
-        stop_srv.cancel();
+        let mut fatal_count = 0usize;
+        let mut fallback_count = 0usize;
+        for h in handles {
+            match h.await.unwrap() {
+                CloudRefineResult::FatalConfig { code, .. } => {
+                    assert_eq!(code, ERR_ASR_AUTH_FAILED);
+                    fatal_count += 1;
+                }
+                CloudRefineResult::Fallback { .. } => fallback_count += 1,
+                other => panic!("unexpected result: {other:?}"),
+            }
+        }
+        assert_eq!(fatal_count, 1);
+        assert_eq!(fallback_count, 2);
+        assert!(refiner_401.is_paused());
+
+        stop_401.cancel();
+        let _ = srv_401.await;
+    }
+
+    #[tokio::test]
+    async fn background_sem3_and_foreground_sem2_are_isolated() {
+        let (base_url, _conns, stop, srv) = spawn_mock_asr_server(|req| {
+            let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
+            let is_bg = body["input"]["messages"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .and_then(|m| m["content"][0]["text"].as_str())
+                == Some("BG_SLOW");
+            if is_bg {
+                MockHttpResponse::json(200, dashscope_ok_json("bg"))
+                    .with_delay(Duration::from_millis(350))
+            } else {
+                MockHttpResponse::json(200, dashscope_ok_json("fg_fast"))
+            }
+        })
+        .await;
+
+        let bg_refiner = CloudAsrRefiner::new_with_isolated_cooldown(
+            AsrSessionConfig {
+                base_url,
+                api_key: "sk-test".into(),
+                model: DEFAULT_CLOUD_ASR_MODEL.into(),
+            },
+            Arc::new(AtomicU64::new(INITIAL_HARD_CAP_MS)),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        let fg_refiner = bg_refiner.new_foreground_sibling();
+
+        // Saturate all 3 permits on bg_refiner.
+        let mut bg_tasks = Vec::new();
+        for _ in 0..CLOUD_ASR_MAX_CONCURRENCY {
+            let rf = bg_refiner.clone();
+            bg_tasks.push(tokio::spawn(async move {
+                rf.refine_pcm(&vec![100i16; 3_200], "BG_SLOW", &CancellationToken::new())
+                    .await
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        // Foreground Branch B (Semaphore(2)) must finish quickly without waiting on Branch A.
+        let fg_start = Instant::now();
+        let fg_pcm = vec![100i16; 3_200];
+        let fg_cancel = CancellationToken::new();
+        let (fg1, fg2) = tokio::join!(
+            fg_refiner.refine_pcm(&fg_pcm, "FG", &fg_cancel),
+            fg_refiner.refine_pcm(&fg_pcm, "FG", &fg_cancel),
+        );
+        let fg_elapsed = fg_start.elapsed();
+        assert!(matches!(fg1, CloudRefineResult::Ok { ref text, .. } if text == "fg_fast"));
+        assert!(matches!(fg2, CloudRefineResult::Ok { ref text, .. } if text == "fg_fast"));
+        assert!(
+            fg_elapsed < Duration::from_millis(200),
+            "foreground Branch-B was blocked by Branch-A saturation ({fg_elapsed:?})"
+        );
+
+        for t in bg_tasks {
+            let r = t.await.unwrap();
+            assert!(matches!(r, CloudRefineResult::Ok { ref text, .. } if text == "bg"));
+        }
+
+        stop.cancel();
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn cloud_only_asr_actor_emits_interim_and_strictly_ordered_finals() {
+        let req_seq = Arc::new(AtomicUsize::new(0));
+        let seq_bg = Arc::clone(&req_seq);
+
+        let (base_url, _conns, stop, srv) = spawn_mock_asr_server(move |_| {
+            let n = seq_bg.fetch_add(1, Ordering::SeqCst) + 1;
+            match n {
+                // Interim for seg-000001
+                1 => MockHttpResponse::json(200, dashscope_ok_json("第一句预览")),
+                // Final for seg-000001 returns SLOWER than seg-000002 to verify strict ordering
+                2 => MockHttpResponse::json(200, dashscope_ok_json("第一句完整文本"))
+                    .with_delay(Duration::from_millis(140)),
+                // Final for seg-000002 returns immediately
+                3 => MockHttpResponse::json(200, dashscope_ok_json("第二句完整文本")),
+                _ => MockHttpResponse::json(200, dashscope_ok_json("extra")),
+            }
+        })
+        .await;
+
+        let actor = AsrActor::new_with_isolated_cooldown(AsrSessionConfig {
+            base_url,
+            api_key: "sk-test".into(),
+            model: DEFAULT_CLOUD_ASR_MODEL.into(),
+        })
+        .unwrap();
+
+        let (in_tx, in_rx) = mpsc::channel(32);
+        let (ctx_tx, ctx_rx) = mpsc::channel(8);
+        let (ev_tx, mut ev_rx) = mpsc::channel(32);
+        let cancel = CancellationToken::new();
+
+        let actor_task = tokio::spawn(actor.run(in_rx, ctx_rx, ev_tx, cancel.clone()));
+
+        ctx_tx
+            .send(AsrContextUpdate {
+                recent_texts: vec!["上一句字幕".into()],
+            })
+            .await
+            .unwrap();
+
+        // Segment 1: feed 640 ms (>= 600 ms interim threshold), wait for interim, then end.
+        in_tx.send(AsrInput::SpeechStart).await.unwrap();
+        in_tx
+            .send(AsrInput::AudioChunk {
+                pcm_s16le: vec![300i16; 10_240],
+            })
+            .await
+            .unwrap();
+
+        let first_ev = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            first_ev,
+            AsrEvent::Interim {
+                segment_id: "seg-000001".into(),
+                revision: 0,
+                text: "第一句预览".into(),
+            }
+        );
+
+        in_tx
+            .send(AsrInput::SpeechEnd {
+                trim_tail_samples: 0,
+                split_tail_samples: 0,
+            })
+            .await
+            .unwrap();
+
+        // Segment 2 immediately follows; its final finishes before seg-000001's final.
+        in_tx.send(AsrInput::SpeechStart).await.unwrap();
+        in_tx
+            .send(AsrInput::AudioChunk {
+                pcm_s16le: vec![300i16; 4_800],
+            })
+            .await
+            .unwrap();
+        in_tx
+            .send(AsrInput::SpeechEnd {
+                trim_tail_samples: 0,
+                split_tail_samples: 0,
+            })
+            .await
+            .unwrap();
+
+        // Close input to trigger graceful drain.
+        drop(in_tx);
+        drop(ctx_tx);
+
+        let mut finals = Vec::new();
+        while let Some(ev) = ev_rx.recv().await {
+            if let AsrEvent::UtteranceFinal {
+                segment_id,
+                revision,
+                text,
+            } = ev
+            {
+                finals.push((segment_id, revision, text));
+            }
+        }
+        actor_task.await.unwrap();
+
+        assert_eq!(
+            finals,
+            vec![
+                ("seg-000001".into(), 100, "第一句完整文本".into()),
+                ("seg-000002".into(), 100, "第二句完整文本".into()),
+            ]
+        );
+
+        stop.cancel();
+        let _ = srv.await;
+    }
+
+    #[test]
+    fn http_error_classification_covers_auth_model_data_uri_and_429() {
+        let empty_hdrs = reqwest::header::HeaderMap::new();
+        assert!(matches!(
+            classify_http_error(StatusCode::UNAUTHORIZED, &empty_hdrs, r#"{"message":"bad key"}"#),
+            AsrHttpError::Fatal { code: ERR_ASR_AUTH_FAILED, .. }
+        ));
+        assert!(matches!(
+            classify_http_error(StatusCode::PAYMENT_REQUIRED, &empty_hdrs, r#"{"message":"quota"}"#),
+            AsrHttpError::Fatal { code: ERR_ASR_AUTH_FAILED, .. }
+        ));
+        assert!(matches!(
+            classify_http_error(StatusCode::FORBIDDEN, &empty_hdrs, r#"{"message":"denied"}"#),
+            AsrHttpError::Fatal { code: ERR_ASR_AUTH_FAILED, .. }
+        ));
+        assert!(matches!(
+            classify_http_error(StatusCode::NOT_FOUND, &empty_hdrs, r#"{"message":"not found"}"#),
+            AsrHttpError::Fatal { code: ERR_ASR_MODEL_INVALID, .. }
+        ));
+        assert!(matches!(
+            classify_http_error(
+                StatusCode::BAD_REQUEST,
+                &empty_hdrs,
+                r#"{"code":"ModelNotFound","message":"model does not exist"}"#
+            ),
+            AsrHttpError::Fatal { code: ERR_ASR_MODEL_INVALID, .. }
+        ));
+        assert!(matches!(
+            classify_http_error(
+                StatusCode::BAD_REQUEST,
+                &empty_hdrs,
+                r#"{"code":"InvalidAudioUrl","message":"data: URI base64 is not supported"}"#
+            ),
+            AsrHttpError::Fatal { code: ERR_ASR_DATA_URI_UNSUPPORTED, .. }
+        ));
+        assert!(matches!(
+            classify_http_error(StatusCode::BAD_REQUEST, &empty_hdrs, r#"{"message":"bad json"}"#),
+            AsrHttpError::Fatal { code: ERR_ASR_BAD_REQUEST, .. }
+        ));
+        assert!(matches!(
+            classify_http_error(StatusCode::PAYLOAD_TOO_LARGE, &empty_hdrs, "too large"),
+            AsrHttpError::PayloadTooLarge { .. }
+        ));
+        let mut hdrs_429 = reqwest::header::HeaderMap::new();
+        hdrs_429.insert(reqwest::header::RETRY_AFTER, "3".parse().unwrap());
+        assert!(matches!(
+            classify_http_error(StatusCode::TOO_MANY_REQUESTS, &hdrs_429, "slow down"),
+            AsrHttpError::RateLimited {
+                retry_after_ms: Some(3_000),
+                ..
+            }
+        ));
     }
 }

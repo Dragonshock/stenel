@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Install EmacsSpeechHelper.app (from GitHub Releases or local source fallback) and
+# Install StenelHelper.app (from GitHub Releases or local source fallback) and
 # download/verify all required ONNX models with zero duplicate download when matching
 # copies already exist on disk.
 #
@@ -10,10 +10,10 @@ set -euo pipefail
 #
 # Options:
 #   --version <ver>       Helper version (default: from VERSION / Cargo.toml / 0.1.0)
-#   --repo <owner/repo>   GitHub repository (default: Dragonshock/emacs-speech)
-#   --install-dir <dir>   Helper install dir (default: ~/.config/emacs/var/emacs-speech.noindex)
-#   --models-dir <dir>    Models root dir (default: ${XDG_DATA_HOME:-~/.local/share}/emacs-speech/models)
-#   --sign-id <id>        Code-signing identity / 40-hex SHA-1 (overrides EMACS_SPEECH_CODESIGN_ID)
+#   --repo <owner/repo>   GitHub repository (default: Dragonshock/stenel)
+#   --install-dir <dir>   Helper install dir (default: ~/.config/emacs/var/stenel.noindex)
+#   --models-dir <dir>    Models root dir (default: ${XDG_DATA_HOME:-~/.local/share}/stenel/models)
+#   --sign-id <id>        Code-signing identity / 40-hex SHA-1 (overrides STENEL_CODESIGN_ID)
 #   --archive <tar.gz>    Install Helper offline from local tarball (never accesses network for Helper)
 #   --sha256 <hex>        Expected SHA-256 hex digest for Helper tarball
 #   --checksums <file>    Local checksum file for Helper tarball
@@ -39,15 +39,15 @@ SCRIPT_DIR="$(resolve_script_dir)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 MANIFEST="${REPO_ROOT}/assets.sha256"
 
-REPO="${EMACS_SPEECH_REPO:-Dragonshock/emacs-speech}"
-INSTALL_DIR="${EMACS_SPEECH_INSTALL_DIR:-${HOME}/.config/emacs/var/emacs-speech.noindex}"
-MODELS_DIR="${EMACS_SPEECH_MODELS_DIR:-${XDG_DATA_HOME:-${HOME}/.local/share}/emacs-speech/models}"
+REPO="${STENEL_REPO:-Dragonshock/stenel}"
+INSTALL_DIR="${STENEL_INSTALL_DIR:-${HOME}/.config/emacs/var/stenel.noindex}"
+MODELS_DIR="${STENEL_MODELS_DIR:-${XDG_DATA_HOME:-${HOME}/.local/share}/stenel/models}"
 VERSION_ARG=""
 SIGN_ID_ARG=""
 LOCAL_ARCHIVE=""
 EXPECTED_SHA_ARG=""
 CHECKSUMS_ARG=""
-EXTRA_CACHE_DIR="${EMACS_SPEECH_MODEL_CACHE_DIR:-}"
+EXTRA_CACHE_DIR="${STENEL_MODEL_CACHE_DIR:-}"
 SOURCE_MODE="auto"
 MODELS_ONLY=0
 SKIP_MODELS=0
@@ -61,8 +61,8 @@ Usage: $(basename "$0") [options]
 Options:
   --version <ver>       Helper version (default: from VERSION / Cargo.toml / 0.1.0)
   --repo <owner/repo>   GitHub repository (default: ${REPO})
-  --install-dir <dir>   Helper install dir (default: ~/.config/emacs/var/emacs-speech.noindex)
-  --models-dir <dir>    Models root dir (default: \${XDG_DATA_HOME:-~/.local/share}/emacs-speech/models)
+  --install-dir <dir>   Helper install dir (default: ~/.config/emacs/var/stenel.noindex)
+  --models-dir <dir>    Models root dir (default: \${XDG_DATA_HOME:-~/.local/share}/stenel/models)
   --sign-id <id>        Code-signing identity / 40-hex SHA-1
   --archive <tar.gz>    Install Helper offline from local tarball
   --sha256 <hex>        Expected SHA-256 hex digest for Helper tarball
@@ -164,13 +164,13 @@ detect_codesign_identity() {
         printf '%s\n' "${SIGN_ID_ARG}"
         return 0
     fi
-    if [[ -n "${EMACS_SPEECH_CODESIGN_ID:-}" ]]; then
-        printf '%s\n' "${EMACS_SPEECH_CODESIGN_ID}"
+    if [[ -n "${STENEL_CODESIGN_ID:-}" ]]; then
+        printf '%s\n' "${STENEL_CODESIGN_ID}"
         return 0
     fi
     local sha1
     sha1="$(security find-identity -v -p codesigning 2>/dev/null \
-        | awk '/Emacs Speech Local Sign(er|ing)/ { print $2; exit }' || true)"
+        | awk '/Stenel Local Sign(er|ing)/ { print $2; exit }' || true)"
     if [[ "${sha1}" =~ ^[0-9A-Fa-f]{40}$ ]]; then
         printf '%s\n' "${sha1}"
         return 0
@@ -257,19 +257,19 @@ install_helper_from_source_fallback() {
 
 install_helper() {
     if [[ "$(uname -s)" != "Darwin" ]] || [[ "$(uname -m)" != "arm64" ]]; then
-        echo "error: EmacsSpeechHelper requires macOS Apple Silicon (arm64)" >&2
+        echo "error: StenelHelper requires macOS Apple Silicon (arm64)" >&2
         exit 1
     fi
 
     local version archive_name tag sign_id
     version="$(resolve_version)"
-    archive_name="emacs-speech-helper-v${version}-arm64-macos.tar.gz"
+    archive_name="stenel-helper-v${version}-arm64-macos.tar.gz"
     tag="v${version}"
     sign_id="$(detect_codesign_identity)"
 
     mkdir -p "${INSTALL_DIR}"
     local stage_dir="${INSTALL_DIR}/.staging-$$.noindex"
-    local final_app="${INSTALL_DIR}/EmacsSpeechHelper.app"
+    local final_app="${INSTALL_DIR}/StenelHelper.app"
     local old_moved=0
     local swap_done=0
 
@@ -382,9 +382,9 @@ install_helper() {
     mkdir -p "${extract_dir}"
     tar -xzf "${archive_path}" -C "${extract_dir}"
 
-    local staged_app="${extract_dir}/EmacsSpeechHelper.app"
+    local staged_app="${extract_dir}/StenelHelper.app"
     if [[ ! -d "${staged_app}" ]]; then
-        echo "error: archive did not contain EmacsSpeechHelper.app" >&2
+        echo "error: archive did not contain StenelHelper.app" >&2
         exit 1
     fi
 
@@ -408,7 +408,7 @@ install_helper() {
     trap - EXIT
 
     local final_app_real
-    final_app_real="$(cd "${INSTALL_DIR}" && pwd -P)/EmacsSpeechHelper.app"
+    final_app_real="$(cd "${INSTALL_DIR}" && pwd -P)/StenelHelper.app"
     /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "${final_app_real}"
     echo "Installed Helper: ${final_app_real} (VERSION=${version})"
 }
@@ -439,8 +439,9 @@ find_and_reuse_existing_model() {
     local expected_sha="$3"
 
     local roots=(
-        "${HOME}/Library/Application Support/EmacsMeetingHelper/models"
+        "${XDG_DATA_HOME:-${HOME}/.local/share}/emacs-speech/models"
         "${HOME}/Library/Application Support/EmacsVideoSubHelper/models"
+        "${HOME}/Library/Application Support/EmacsMeetingHelper/models"
         "${REPO_ROOT}/assets"
         "${REPO_ROOT}/../v1/helper/assets"
         "${REPO_ROOT}/../v2/helper/assets"

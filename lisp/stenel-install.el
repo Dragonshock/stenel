@@ -1,16 +1,16 @@
-;;; emacs-speech-install.el --- Helper/model installer, source builder & doctor -*- lexical-binding: t; -*-
+;;; stenel-install.el --- Helper/model installer, source builder & doctor -*- lexical-binding: t; -*-
 
 ;;; Commentary:
 ;; Leaf module (zero project-internal `require's) providing:
-;; - `defgroup emacs-speech' and the 3 path `defcustom's (all defaulting to
+;; - `defgroup stenel' and the 3 path `defcustom's (all defaulting to
 ;;   nil and resolved strictly at runtime so `.elc' never bakes local paths).
-;; - Single-source version constant `emacs-speech-helper-version'.
-;; - Symlink-piercing `(emacs-speech-package-root)' for straight.el layouts.
-;; - Sub-0.1ms `(emacs-speech-install-ready-p)' check (zero subprocesses).
-;; - `emacs-speech-install-before-replace-hook' for graceful pre-upgrade
+;; - Single-source version constant `stenel-helper-version'.
+;; - Symlink-piercing `(stenel-package-root)' for straight.el layouts.
+;; - Sub-0.1ms `(stenel-install-ready-p)' check (zero subprocesses).
+;; - `stenel-install-before-replace-hook' for graceful pre-upgrade
 ;;   Helper shutdown without breaking the acyclic DAG.
-;; - Three plain `M-x' commands (`emacs-speech-install',
-;;   `emacs-speech-build-from-source', `emacs-speech-doctor'), all non-blocking
+;; - Three plain `M-x' commands (`stenel-install',
+;;   `stenel-build-from-source', `stenel-doctor'), all non-blocking
 ;;   and gated for macOS (Apple Silicon) at runtime.
 
 ;;; Code:
@@ -20,109 +20,115 @@
 
 ;;; Customization Group & Runtime-Resolved Path Knobs
 
-(defgroup emacs-speech nil
-  "Real-time meeting and media speech transcription directly in Emacs."
+(defgroup stenel nil
+  "Live speech transcription (microphone and system audio) directly in Emacs."
   :group 'multimedia
-  :prefix "emacs-speech-")
+  :prefix "stenel-")
 
-(defconst emacs-speech-helper-version "0.1.0"
-  "Expected SemVer of `EmacsSpeechHelper.app' matching repository `VERSION'.")
+(defconst stenel-helper-version "0.1.0"
+  "Expected SemVer of `StenelHelper.app' matching repository `VERSION'.")
 
-(defconst emacs-speech-helper-release-sha256
-  "a78d0b24f74808f0468e5d7a99aaeb477c57368f15bf6db3cd686335b9ae6a11"
+(defconst stenel-helper-release-sha256
+  "e75a18b6996dd0a2ef94747f9dc58cc6a926ab647a4ee56bd2244d8095bdeadc"
   "Expected SHA-256 hex digest of the v0.1.0 arm64 macOS Helper tarball.")
 
-(defcustom emacs-speech-helper-app nil
-  "Path to `EmacsSpeechHelper.app', or nil to use the hidden default directory.
+(defcustom stenel-helper-app nil
+  "Path to `StenelHelper.app', or nil to use the hidden default directory.
 When nil, resolved at runtime to
-`EmacsSpeechHelper.app' inside `(emacs-speech-helper-install-dir)'."
+`StenelHelper.app' inside `(stenel-helper-install-dir)'."
   :type '(choice (const :tag "Default hidden .noindex directory" nil)
-                 (file :tag "Custom EmacsSpeechHelper.app path"))
-  :group 'emacs-speech)
+                 (file :tag "Custom StenelHelper.app path"))
+  :group 'stenel)
 
-(defcustom emacs-speech-models-dir nil
+(defcustom stenel-models-dir nil
   "Root directory holding ONNX models, or nil for the runtime default.
-When nil, resolved at runtime to `~/.local/share/emacs-speech/models'
-\(or `$XDG_DATA_HOME/emacs-speech/models' if set)."
-  :type '(choice (const :tag "Default (~/.local/share/emacs-speech/models)" nil)
+When nil, resolved at runtime to `~/.local/share/stenel/models'
+\(or `$XDG_DATA_HOME/stenel/models' if set)."
+  :type '(choice (const :tag "Default (~/.local/share/stenel/models)" nil)
                  (directory :tag "Custom models directory"))
-  :group 'emacs-speech)
+  :group 'stenel)
 
-(defcustom emacs-speech-credentials-file nil
+(defcustom stenel-credentials-file nil
   "Path to `credentials.env', or nil for the runtime default chain.
-When nil, resolves to `~/.config/emacs-speech/credentials.env', falling back
-to `~/.config/emacs-meeting/credentials.env' when the primary file does not
+When nil, resolves to `~/.config/stenel/credentials.env', falling back to
+`~/.config/emacs-speech/credentials.env' and then to
+`~/.config/emacs-meeting/credentials.env' when the preferred file does not
 exist.  Only the path is forwarded to the Helper; secret contents are never
 read into the Emacs Lisp heap."
-  :type '(choice (const :tag "Default (~/.config/emacs-speech/credentials.env)" nil)
+  :type '(choice (const :tag "Default (~/.config/stenel/credentials.env)" nil)
                  (file :tag "Custom credentials.env path"))
-  :group 'emacs-speech)
+  :group 'stenel)
 
 ;;; Hooks & Single-Process Install Lock
 
-(defvar emacs-speech-install-before-replace-hook nil
-  "Abnormal hook run before replacing or building `EmacsSpeechHelper.app'.
+(defvar stenel-install-before-replace-hook nil
+  "Abnormal hook run before replacing or building `StenelHelper.app'.
 Each function receives one argument, ON-READY, a zero-argument continuation
 callback.  Hook functions may signal `user-error' to abort replacement (for
 example when a recording session is active), or shut down an idle Helper
 asynchronously before invoking ON-READY.")
 
-(defvar emacs-speech-install--active-proc nil
+(defvar stenel-install--active-proc nil
   "Currently running async installation/build process, or nil.")
 
-(defvar emacs-speech-install--doctor-proc nil
+(defvar stenel-install--doctor-proc nil
   "Currently running async doctor diagnostic process, or nil.")
 
-(defconst emacs-speech-install--buffer-name "*emacs-speech-install*"
+(defconst stenel-install--buffer-name "*stenel-install*"
   "Buffer name used to display live async install/build output.")
 
-(defconst emacs-speech-install--doctor-buffer-name "*emacs-speech-doctor*"
-  "Read-only buffer name used to display `emacs-speech-doctor' diagnostics.")
+(defconst stenel-install--doctor-buffer-name "*stenel-doctor*"
+  "Read-only buffer name used to display `stenel-doctor' diagnostics.")
 
 ;;; Runtime Path Resolution (Never Evaluated at Load/Compile Time)
 
-(defun emacs-speech-helper-install-dir ()
+(defun stenel-helper-install-dir ()
   "Return the runtime-resolved hidden `.noindex' directory for the Helper."
-  (expand-file-name "var/emacs-speech.noindex" user-emacs-directory))
+  (expand-file-name "var/stenel.noindex" user-emacs-directory))
 
-(defun emacs-speech-helper-app-path ()
-  "Return the runtime-resolved path to `EmacsSpeechHelper.app'."
-  (if (and (stringp emacs-speech-helper-app)
-           (not (string-empty-p emacs-speech-helper-app)))
-      (expand-file-name emacs-speech-helper-app)
-    (expand-file-name "EmacsSpeechHelper.app"
-                      (emacs-speech-helper-install-dir))))
+(defun stenel-helper-app-path ()
+  "Return the runtime-resolved path to `StenelHelper.app'."
+  (if (and (stringp stenel-helper-app)
+           (not (string-empty-p stenel-helper-app)))
+      (expand-file-name stenel-helper-app)
+    (expand-file-name "StenelHelper.app"
+                      (stenel-helper-install-dir))))
 
-(defun emacs-speech-models-dir-path ()
+(defun stenel-models-dir-path ()
   "Return the runtime-resolved root directory for ONNX models."
-  (if (and (stringp emacs-speech-models-dir)
-           (not (string-empty-p emacs-speech-models-dir)))
-      (expand-file-name emacs-speech-models-dir)
+  (if (and (stringp stenel-models-dir)
+           (not (string-empty-p stenel-models-dir)))
+      (expand-file-name stenel-models-dir)
     (let ((xdg (getenv "XDG_DATA_HOME")))
       (if (and (stringp xdg) (not (string-empty-p xdg)))
-          (expand-file-name "emacs-speech/models" xdg)
-        (expand-file-name "~/.local/share/emacs-speech/models")))))
+          (expand-file-name "stenel/models" xdg)
+        (expand-file-name "~/.local/share/stenel/models")))))
 
-(defun emacs-speech-credentials-file-path ()
+(defun stenel-credentials-file-path ()
   "Return the runtime-resolved path to `credentials.env'.
-Never reads secret contents into Emacs; only checks file existence to fall
-back from `~/.config/emacs-speech/credentials.env' to
-`~/.config/emacs-meeting/credentials.env'."
-  (if (and (stringp emacs-speech-credentials-file)
-           (not (string-empty-p emacs-speech-credentials-file)))
-      (expand-file-name emacs-speech-credentials-file)
+Resolution is strictly runtime and three levels deep: the explicit
+`stenel-credentials-file', then `${XDG_CONFIG_HOME:-~/.config}/stenel/`,
+then `emacs-speech/', then `emacs-meeting/' (first existing file wins,
+defaulting to the `stenel/' path when none exists yet).
+Never reads secret contents into Emacs; only checks file existence so the
+legacy `emacs-speech' and `emacs-meeting' installations keep working."
+  (if (and (stringp stenel-credentials-file)
+           (not (string-empty-p stenel-credentials-file)))
+      (expand-file-name stenel-credentials-file)
     (let* ((xdg (getenv "XDG_CONFIG_HOME"))
            (cfg-root (if (and (stringp xdg) (not (string-empty-p xdg)))
                          xdg
                        "~/.config"))
-           (primary (expand-file-name "emacs-speech/credentials.env" cfg-root))
-           (fallback (expand-file-name "emacs-meeting/credentials.env" cfg-root)))
+           (primary (expand-file-name "stenel/credentials.env" cfg-root))
+           (speech (expand-file-name "emacs-speech/credentials.env" cfg-root))
+           (meeting (expand-file-name "emacs-meeting/credentials.env" cfg-root)))
       (cond
        ((file-exists-p primary) primary)
-       ((file-exists-p fallback) fallback)
+       ((file-exists-p speech) speech)
+       ((file-exists-p meeting) meeting)
        (t primary)))))
 
-(defun emacs-speech-install--locate-el-source (lib-name)
+(defun stenel-install--locate-el-source (lib-name)
   "Locate `.el' source file for LIB-NAME, piercing `.elc' to straight symlinks."
   (let ((direct (locate-library (concat lib-name ".el") t)))
     (or direct
@@ -133,8 +139,8 @@ back from `~/.config/emacs-speech/credentials.env' to
                   (if (file-exists-p el) el any))
               any))))))
 
-(defun emacs-speech-install--walk-up-repo-root (start-dir require-helper-source)
-  "Walk upward from START-DIR to locate the `emacs-speech' repository root.
+(defun stenel-install--walk-up-repo-root (start-dir require-helper-source)
+  "Walk upward from START-DIR to locate the `stenel' repository root.
 When REQUIRE-HELPER-SOURCE is non-nil, also require `Cargo.toml' (at root or
 under `helper/')."
   (let ((dir (file-name-as-directory start-dir))
@@ -155,21 +161,22 @@ under `helper/')."
               (setq dir parent))))))
     found))
 
-(defun emacs-speech-package-root (&optional require-helper-source)
-  "Locate the physical `emacs-speech' repository root, piercing symlinks.
+(defun stenel-package-root (&optional require-helper-source)
+  "Locate the physical `stenel' repository root, piercing symlinks.
 Uses `(file-truename (locate-library ...))' to pierce `straight/build/'
-symlinks back to `straight/repos/emacs-speech/'.
+symlinks back to `straight/repos/stenel/'.
 When REQUIRE-HELPER-SOURCE is non-nil, requires `helper/Cargo.toml' to exist."
-  (let* ((lib-path (or (emacs-speech-install--locate-el-source "emacs-speech-core")
-                       (emacs-speech-install--locate-el-source "emacs-speech-install")))
+  (let* ((lib-path (or (stenel-install--locate-el-source "stenel-core")
+                       (stenel-install--locate-el-source "stenel-install")
+                       (stenel-install--locate-el-source "stenel")))
          (true-path (and lib-path (file-truename lib-path)))
          (true-dir (and true-path (file-name-directory true-path)))
          (raw-dir (and lib-path (file-name-directory lib-path))))
     (or (and true-dir
-             (emacs-speech-install--walk-up-repo-root true-dir require-helper-source))
+             (stenel-install--walk-up-repo-root true-dir require-helper-source))
         (and (not require-helper-source)
              raw-dir
-             (emacs-speech-install--walk-up-repo-root raw-dir nil))
+             (stenel-install--walk-up-repo-root raw-dir nil))
         (and (not require-helper-source)
              true-dir
              ;; Fallback: parent of `lisp/' when repository metadata files are absent.
@@ -181,7 +188,7 @@ When REQUIRE-HELPER-SOURCE is non-nil, requires `helper/Cargo.toml' to exist."
 
 ;;; Fast (< 0.1 ms) Readiness & Version Check (Zero Subprocesses)
 
-(defun emacs-speech-install--read-version-file (dir)
+(defun stenel-install--read-version-file (dir)
   "Read and trim `VERSION' text file inside DIR, or return nil if missing."
   (let ((vfile (expand-file-name "VERSION" dir)))
     (when (file-readable-p vfile)
@@ -192,45 +199,45 @@ When REQUIRE-HELPER-SOURCE is non-nil, requires `helper/Cargo.toml' to exist."
               (unless (string-empty-p txt) txt)))
         (error nil)))))
 
-(defun emacs-speech-install--vad-model-present-p (&optional app-path models-dir)
+(defun stenel-install--vad-model-present-p (&optional app-path models-dir)
   "Return non-nil if `silero_vad_16k.onnx' is present in MODELS-DIR or APP-PATH."
-  (let ((mdir (or models-dir (emacs-speech-models-dir-path)))
-        (app (or app-path (emacs-speech-helper-app-path))))
+  (let ((mdir (or models-dir (stenel-models-dir-path)))
+        (app (or app-path (stenel-helper-app-path))))
     (or (file-exists-p (expand-file-name "silero_vad_16k.onnx" mdir))
         (file-exists-p (expand-file-name "Contents/Resources/silero_vad_16k.onnx" app)))))
 
-(defun emacs-speech-install-ready-p ()
+(defun stenel-install-ready-p ()
   "Return non-nil if Helper `.app' matches expected version and VAD exists.
 Performs only local `file-exists-p' and small `VERSION' text read (< 0.1 ms,
 zero subprocesses, zero network)."
-  (let* ((app (emacs-speech-helper-app-path))
+  (let* ((app (stenel-helper-app-path))
          (app-dir (file-name-directory (directory-file-name app)))
-         (exe (expand-file-name "Contents/MacOS/emacs-speech-helper" app))
-         (installed-ver (emacs-speech-install--read-version-file app-dir)))
+         (exe (expand-file-name "Contents/MacOS/stenel-helper" app))
+         (installed-ver (stenel-install--read-version-file app-dir)))
     (and (file-exists-p exe)
-         (equal installed-ver emacs-speech-helper-version)
-         (emacs-speech-install--vad-model-present-p app))))
+         (equal installed-ver stenel-helper-version)
+         (stenel-install--vad-model-present-p app))))
 
-(defun emacs-speech-install-running-p ()
+(defun stenel-install-running-p ()
   "Return non-nil if an async install or source build process is currently active."
-  (and (processp emacs-speech-install--active-proc)
-       (process-live-p emacs-speech-install--active-proc)))
+  (and (processp stenel-install--active-proc)
+       (process-live-p stenel-install--active-proc)))
 
 ;;; Pre-Replace Hook Chaining & Async Process Runner
 
-(defun emacs-speech-install--run-before-replace-hooks (hooks on-ready)
+(defun stenel-install--run-before-replace-hooks (hooks on-ready)
   "Run HOOKS sequentially; each hook calls its continuation before the next.
 Invokes ON-READY once all hooks complete."
   (if (null hooks)
       (funcall on-ready)
     (funcall (car hooks)
              (lambda ()
-               (emacs-speech-install--run-before-replace-hooks
+               (stenel-install--run-before-replace-hooks
                 (cdr hooks) on-ready)))))
 
-(defun emacs-speech-install--prepare-log-buffer (title)
-  "Prepare and display `*emacs-speech-install*' buffer with header TITLE."
-  (let ((buf (get-buffer-create emacs-speech-install--buffer-name)))
+(defun stenel-install--prepare-log-buffer (title)
+  "Prepare and display `*stenel-install*' buffer with header TITLE."
+  (let ((buf (get-buffer-create stenel-install--buffer-name)))
     (with-current-buffer buf
       (setq buffer-read-only nil)
       (goto-char (point-max))
@@ -242,7 +249,7 @@ Invokes ON-READY once all hooks complete."
       (display-buffer buf))
     buf))
 
-(defun emacs-speech-install--append-log (buf text)
+(defun stenel-install--append-log (buf text)
   "Append TEXT to install log buffer BUF safely."
   (when (buffer-live-p buf)
     (with-current-buffer buf
@@ -253,17 +260,17 @@ Invokes ON-READY once all hooks complete."
         (when at-end
           (goto-char (point-max)))))))
 
-(defun emacs-speech-install--start-bash-process (title root script-body &optional on-complete)
+(defun stenel-install--start-bash-process (title root script-body &optional on-complete)
   "Run SCRIPT-BODY asynchronously via `/bin/bash -euo pipefail -c' in ROOT.
-Streams output into `*emacs-speech-install*'.  Calls ON-COMPLETE with
+Streams output into `*stenel-install*'.  Calls ON-COMPLETE with
 \(OK-P STATUS-MSG) when finished."
-  (when (emacs-speech-install-running-p)
-    (user-error "emacs-speech: 已有安装或构建任务正在运行（详见 %s）"
-                emacs-speech-install--buffer-name))
-  (let* ((buf (emacs-speech-install--prepare-log-buffer title))
+  (when (stenel-install-running-p)
+    (user-error "stenel: 已有安装或构建任务正在运行（详见 %s）"
+                stenel-install--buffer-name))
+  (let* ((buf (stenel-install--prepare-log-buffer title))
          (default-directory (file-name-as-directory root))
          (proc (make-process
-                :name "emacs-speech-install"
+                :name "stenel-install"
                 :buffer buf
                 :command (list "/bin/bash" "-euo" "pipefail" "-c" script-body)
                 :connection-type 'pipe
@@ -271,54 +278,54 @@ Streams output into `*emacs-speech-install*'.  Calls ON-COMPLETE with
                 :sentinel
                 (lambda (p event)
                   (when (memq (process-status p) '(exit signal))
-                    (when (eq p emacs-speech-install--active-proc)
-                      (setq emacs-speech-install--active-proc nil))
+                    (when (eq p stenel-install--active-proc)
+                      (setq stenel-install--active-proc nil))
                     (let* ((code (process-exit-status p))
                            (ok (and (eq (process-status p) 'exit) (= code 0)))
                            (trimmed (string-trim event))
                            (msg (if ok
                                     (format "%s完成" title)
                                   (format "%s失败 (%s，exit=%d)" title trimmed code))))
-                      (emacs-speech-install--append-log
+                      (stenel-install--append-log
                        buf (format "\n=== %s ===\n" msg))
-                      (message "emacs-speech: %s" msg)
+                      (message "stenel: %s" msg)
                       (when on-complete
                         (funcall on-complete ok msg))))))))
-    (setq emacs-speech-install--active-proc proc)
+    (setq stenel-install--active-proc proc)
     proc))
 
 ;;; Platform Guard Helper
 
-(defun emacs-speech-install--assert-darwin ()
+(defun stenel-install--assert-darwin ()
   "Signal `user-error' on non-macOS platforms."
   (unless (eq system-type 'darwin)
-    (user-error "emacs-speech 仅支持 macOS (Apple Silicon)")))
+    (user-error "stenel 仅支持 macOS (Apple Silicon)")))
 
 ;;; Public Interactive Commands (Plain M-x, Zero Keybindings)
 
 ;;;###autoload
-(defun emacs-speech-install (&optional on-complete)
-  "Asynchronously install `EmacsSpeechHelper.app' and required ONNX models.
-Runs `emacs-speech-install-before-replace-hook' first to ensure no active
+(defun stenel-install (&optional on-complete)
+  "Asynchronously install `StenelHelper.app' and required ONNX models.
+Runs `stenel-install-before-replace-hook' first to ensure no active
 recording session is running and any warm idle Helper is shut down cleanly.
-Streams output into `*emacs-speech-install*' without blocking Emacs.
+Streams output into `*stenel-install*' without blocking Emacs.
 Optional ON-COMPLETE is called with (OK-P MESSAGE) upon completion."
   (interactive)
-  (emacs-speech-install--assert-darwin)
-  (when (emacs-speech-install-running-p)
-    (user-error "emacs-speech: 已有安装或构建任务正在运行（详见 %s）"
-                emacs-speech-install--buffer-name))
-  (let* ((root (or (emacs-speech-package-root nil)
-                   (user-error "emacs-speech: 无法定位仓库根目录，请检查安装路径")))
-         (install-dir (emacs-speech-helper-install-dir))
-         (models-dir (emacs-speech-models-dir-path))
+  (stenel-install--assert-darwin)
+  (when (stenel-install-running-p)
+    (user-error "stenel: 已有安装或构建任务正在运行（详见 %s）"
+                stenel-install--buffer-name))
+  (let* ((root (or (stenel-package-root nil)
+                   (user-error "stenel: 无法定位仓库根目录，请检查安装路径")))
+         (install-dir (stenel-helper-install-dir))
+         (models-dir (stenel-models-dir-path))
          (install-sh (expand-file-name "scripts/install.sh" root))
          (helper-sh (expand-file-name "scripts/install-helper.sh" root))
          (models-sh (expand-file-name "scripts/download-models.sh" root))
          (cmd
           (cond
            ((file-exists-p install-sh)
-            (format "EMACS_SPEECH_INSTALL_DIR=%s EMACS_SPEECH_MODELS_DIR=%s %s"
+            (format "STENEL_INSTALL_DIR=%s STENEL_MODELS_DIR=%s %s"
                     (shell-quote-argument install-dir)
                     (shell-quote-argument models-dir)
                     (shell-quote-argument install-sh)))
@@ -329,32 +336,32 @@ Optional ON-COMPLETE is called with (OK-P MESSAGE) upon completion."
                     (shell-quote-argument models-sh)
                     (shell-quote-argument models-dir)))
            (t
-            (user-error "emacs-speech: 在 %s/scripts 下未找到 install.sh 或 install-helper.sh"
+            (user-error "stenel: 在 %s/scripts 下未找到 install.sh 或 install-helper.sh"
                         root)))))
-    (emacs-speech-install--run-before-replace-hooks
-     emacs-speech-install-before-replace-hook
+    (stenel-install--run-before-replace-hooks
+     stenel-install-before-replace-hook
      (lambda ()
-       (message "emacs-speech: 开始后台安装 Helper 与模型（详见 %s）..."
-                emacs-speech-install--buffer-name)
-       (emacs-speech-install--start-bash-process
-        "安装 EmacsSpeechHelper 与模型" root cmd on-complete)))))
+       (message "stenel: 开始后台安装 Helper 与模型（详见 %s）..."
+                stenel-install--buffer-name)
+       (stenel-install--start-bash-process
+        "安装 StenelHelper 与模型" root cmd on-complete)))))
 
 ;;;###autoload
-(defun emacs-speech-build-from-source (&optional on-complete)
-  "Asynchronously build `EmacsSpeechHelper.app' from local source and install it.
+(defun stenel-build-from-source (&optional on-complete)
+  "Asynchronously build `StenelHelper.app' from local source and install it.
 Locates the physical source repository containing `helper/Cargo.toml',
-stops any idle Helper via `emacs-speech-install-before-replace-hook', then
+stops any idle Helper via `stenel-install-before-replace-hook', then
 runs `fetch-sherpa-onnx.sh' (if needed), `build-app.sh', and
-`download-models.sh' in `*emacs-speech-install*' without blocking Emacs."
+`download-models.sh' in `*stenel-install*' without blocking Emacs."
   (interactive)
-  (emacs-speech-install--assert-darwin)
-  (when (emacs-speech-install-running-p)
-    (user-error "emacs-speech: 已有安装或构建任务正在运行（详见 %s）"
-                emacs-speech-install--buffer-name))
-  (let* ((root (or (emacs-speech-package-root t)
-                   (user-error "emacs-speech: 未找到含 helper/Cargo.toml 的源码仓库根目录")))
-         (install-dir (emacs-speech-helper-install-dir))
-         (models-dir (emacs-speech-models-dir-path))
+  (stenel-install--assert-darwin)
+  (when (stenel-install-running-p)
+    (user-error "stenel: 已有安装或构建任务正在运行（详见 %s）"
+                stenel-install--buffer-name))
+  (let* ((root (or (stenel-package-root t)
+                   (user-error "stenel: 未找到含 helper/Cargo.toml 的源码仓库根目录")))
+         (install-dir (stenel-helper-install-dir))
+         (models-dir (stenel-models-dir-path))
          (fetch-sh (expand-file-name "scripts/fetch-sherpa-onnx.sh" root))
          (build-sh (expand-file-name "scripts/build-app.sh" root))
          (install-sh (expand-file-name "scripts/install.sh" root))
@@ -364,7 +371,7 @@ runs `fetch-sherpa-onnx.sh' (if needed), `build-app.sh', and
          (sherpa-lib-legacy (expand-file-name
                              "helper/vendor/sherpa-onnx/lib/libsherpa-onnx-c-api.a" root)))
     (unless (file-exists-p build-sh)
-      (user-error "emacs-speech: 未找到源码构建脚本 %s" build-sh))
+      (user-error "stenel: 未找到源码构建脚本 %s" build-sh))
     (let* ((steps nil))
       (when (and (not (file-exists-p sherpa-lib-root))
                  (not (file-exists-p sherpa-lib-legacy))
@@ -386,26 +393,26 @@ runs `fetch-sherpa-onnx.sh' (if needed), `build-app.sh', and
                       (shell-quote-argument models-dir))
               steps)))
       (let ((cmd (mapconcat #'identity (nreverse steps) " && ")))
-        (emacs-speech-install--run-before-replace-hooks
-         emacs-speech-install-before-replace-hook
+        (stenel-install--run-before-replace-hooks
+         stenel-install-before-replace-hook
          (lambda ()
-           (message "emacs-speech: 开始后台源码构建 Helper（详见 %s）..."
-                    emacs-speech-install--buffer-name)
-           (emacs-speech-install--start-bash-process
-            "源码构建 EmacsSpeechHelper" root cmd on-complete)))))))
+           (message "stenel: 开始后台源码构建 Helper（详见 %s）..."
+                    stenel-install--buffer-name)
+           (stenel-install--start-bash-process
+            "源码构建 StenelHelper" root cmd on-complete)))))))
 
 ;;; Doctor Diagnostics
 
-(defun emacs-speech-doctor--collect-local-summary ()
+(defun stenel-doctor--collect-local-summary ()
   "Collect fast local diagnostic facts (paths, files, permissions) as a plist.
 Never reads secret contents of `credentials.env'."
-  (let* ((root (emacs-speech-package-root nil))
-         (install-dir (emacs-speech-helper-install-dir))
-         (app (emacs-speech-helper-app-path))
-         (exe (expand-file-name "Contents/MacOS/emacs-speech-helper" app))
+  (let* ((root (stenel-package-root nil))
+         (install-dir (stenel-helper-install-dir))
+         (app (stenel-helper-app-path))
+         (exe (expand-file-name "Contents/MacOS/stenel-helper" app))
          (app-dir (file-name-directory (directory-file-name app)))
-         (installed-ver (emacs-speech-install--read-version-file app-dir))
-         (models-dir (emacs-speech-models-dir-path))
+         (installed-ver (stenel-install--read-version-file app-dir))
+         (models-dir (stenel-models-dir-path))
          (vad-path (expand-file-name "silero_vad_16k.onnx" models-dir))
          (gtcrn-path (expand-file-name "gtcrn_simple.onnx" models-dir))
          (pf-dir (expand-file-name
@@ -414,7 +421,7 @@ Never reads secret contents of `credentials.env'."
          (pf-ok (and (file-exists-p (expand-file-name "encoder.int8.onnx" pf-dir))
                      (file-exists-p (expand-file-name "decoder.int8.onnx" pf-dir))
                      (file-exists-p (expand-file-name "tokens.txt" pf-dir))))
-         (cred-path (emacs-speech-credentials-file-path))
+         (cred-path (stenel-credentials-file-path))
          (cred-exists (file-exists-p cred-path))
          (cred-readable (and cred-exists (file-readable-p cred-path)))
          (cred-modes (when cred-exists
@@ -424,9 +431,9 @@ Never reads secret contents of `credentials.env'."
           :helper-app app
           :helper-exe exe
           :helper-exists (file-exists-p exe)
-          :expected-version emacs-speech-helper-version
+          :expected-version stenel-helper-version
           :installed-version installed-ver
-          :version-match (equal installed-ver emacs-speech-helper-version)
+          :version-match (equal installed-ver stenel-helper-version)
           :models-dir models-dir
           :vad-exists (file-exists-p vad-path)
           :gtcrn-exists (file-exists-p gtcrn-path)
@@ -436,9 +443,9 @@ Never reads secret contents of `credentials.env'."
           :credentials-readable cred-readable
           :credentials-modes cred-modes)))
 
-(defun emacs-speech-doctor--render-buffer (content)
-  "Render diagnostic report CONTENT into read-only `*emacs-speech-doctor*'."
-  (let ((buf (get-buffer-create emacs-speech-install--doctor-buffer-name)))
+(defun stenel-doctor--render-buffer (content)
+  "Render diagnostic report CONTENT into read-only `*stenel-doctor*'."
+  (let ((buf (get-buffer-create stenel-install--doctor-buffer-name)))
     (with-current-buffer buf
       (setq buffer-read-only nil)
       (erase-buffer)
@@ -449,7 +456,7 @@ Never reads secret contents of `credentials.env'."
       (display-buffer buf))
     buf))
 
-(defun emacs-speech-doctor--format-static-section (info)
+(defun stenel-doctor--format-static-section (info)
   "Format local diagnostic plist INFO into structured report text."
   (let* ((app (plist-get info :helper-app))
          (helper-ok (plist-get info :helper-exists))
@@ -462,7 +469,7 @@ Never reads secret contents of `credentials.env'."
          (cred-readable (plist-get info :credentials-readable))
          (cred-modes (plist-get info :credentials-modes)))
     (concat
-     (format "Emacs Speech Doctor Report (%s)\n"
+     (format "Stenel Doctor Report (%s)\n"
              (format-time-string "%Y-%m-%d %H:%M:%S"))
      "============================================================\n\n"
      "[1] Helper Bundle & Version\n"
@@ -478,7 +485,7 @@ Never reads secret contents of `credentials.env'."
      (format "  silero_vad_16k   : %s\n"
              (if (plist-get info :vad-exists) "OK" "MISSING"))
      (format "  gtcrn_simple     : %s\n"
-             (if (plist-get info :gtcrn-exists) "OK" "MISSING (voice will degrade to raw PCM VAD)"))
+             (if (plist-get info :gtcrn-exists) "OK" "MISSING (audio will degrade to raw PCM VAD)"))
      (format "  Paraformer INT8  : %s\n\n"
              (if (plist-get info :paraformer-exists) "OK" "MISSING"))
      "[3] Credentials & Cloud/Offline Mode (values never printed)\n"
@@ -492,18 +499,18 @@ Never reads secret contents of `credentials.env'."
      "\n")))
 
 ;;;###autoload
-(defun emacs-speech-doctor ()
-  "Run asynchronous environment diagnostics and display `*emacs-speech-doctor*'.
+(defun stenel-doctor ()
+  "Run asynchronous environment diagnostics and display `*stenel-doctor*'.
 Checks Helper path/version/codesign/`otool -L', Spotlight `.noindex'
 exclusion, model checksums, credentials path/readability, and UDS socket."
   (interactive)
-  (emacs-speech-install--assert-darwin)
-  (when (and (processp emacs-speech-install--doctor-proc)
-             (process-live-p emacs-speech-install--doctor-proc))
-    (delete-process emacs-speech-install--doctor-proc)
-    (setq emacs-speech-install--doctor-proc nil))
-  (let* ((info (emacs-speech-doctor--collect-local-summary))
-         (header (emacs-speech-doctor--format-static-section info))
+  (stenel-install--assert-darwin)
+  (when (and (processp stenel-install--doctor-proc)
+             (process-live-p stenel-install--doctor-proc))
+    (delete-process stenel-install--doctor-proc)
+    (setq stenel-install--doctor-proc nil))
+  (let* ((info (stenel-doctor--collect-local-summary))
+         (header (stenel-doctor--format-static-section info))
          (app (plist-get info :helper-app))
          (exe (plist-get info :helper-exe))
          (install-dir (plist-get info :install-dir))
@@ -548,9 +555,9 @@ exclusion, model checksums, credentials path/readability, and UDS socket."
             "echo ''"
             "echo '[5] Spotlight / Alfred .noindex Exclusion'"
             (format "if [ -d %s ]; then" (shell-quote-argument install-dir))
-            (format "  hits=$(mdfind -onlyin %s 'kMDItemFSName == \"*\"' 2>/dev/null | wc -l | tr -d ' ')"
+            (format "  hits=$(mdfind -onlyin %s 'kMDItemFSName == \"*Stenel*\"' 2>/dev/null | wc -l | tr -d ' ')"
                     (shell-quote-argument install-dir))
-            "  echo \"  mdfind hits      : ${hits} (expected 0)\""
+            "  echo \"  mdfind *Stenel*  : ${hits} (expected 0)\""
             "else"
             "  echo '  Install dir does not exist yet'"
             "fi"
@@ -569,8 +576,8 @@ exclusion, model checksums, credentials path/readability, and UDS socket."
               "echo '  install.sh not found; skipped SHA-256 verification'"))
             "echo ''"
             "echo '[7] UDS Socket & Live Helper Status'"
-            "tmp_dir=${ES_IPC_SOCKET_DIR:-$(getconf DARWIN_USER_TEMP_DIR)}"
-            "sock=\"${tmp_dir%/}/es-v1/s.sock\""
+            "tmp_dir=${STENEL_IPC_SOCKET_DIR:-$(getconf DARWIN_USER_TEMP_DIR)}"
+            "sock=\"${tmp_dir%/}/st-v1/s.sock\""
             "sock_bytes=$(printf '%s' \"$sock\" | wc -c | tr -d ' ')"
             "echo \"  UDS socket path  : ${sock} (${sock_bytes} bytes, max 103)\""
             "if [ -S \"$sock\" ]; then"
@@ -579,13 +586,13 @@ exclusion, model checksums, credentials path/readability, and UDS socket."
             "  echo '  Socket state     : IDLE (no Helper running, 0 MB RSS)'"
             "fi")
            "\n"))
-         (out-buf (generate-new-buffer " *emacs-speech-doctor-out*"))
+         (out-buf (generate-new-buffer " *stenel-doctor-out*"))
          (default-directory temporary-file-directory))
-    (emacs-speech-doctor--render-buffer
+    (stenel-doctor--render-buffer
      (concat header "正在异步执行 codesign / otool / mdfind / 模型与 UDS 探测...\n"))
-    (setq emacs-speech-install--doctor-proc
+    (setq stenel-install--doctor-proc
           (make-process
-           :name "emacs-speech-doctor"
+           :name "stenel-doctor"
            :buffer out-buf
            :command (list "/bin/bash" "-c" script)
            :connection-type 'pipe
@@ -593,14 +600,14 @@ exclusion, model checksums, credentials path/readability, and UDS socket."
            :sentinel
            (lambda (p _event)
              (when (memq (process-status p) '(exit signal))
-               (when (eq p emacs-speech-install--doctor-proc)
-                 (setq emacs-speech-install--doctor-proc nil))
+               (when (eq p stenel-install--doctor-proc)
+                 (setq stenel-install--doctor-proc nil))
                (let ((dyn (if (buffer-live-p out-buf)
                               (with-current-buffer out-buf (buffer-string))
                             "")))
                  (when (buffer-live-p out-buf)
                    (kill-buffer out-buf))
-                 (emacs-speech-doctor--render-buffer (concat header dyn)))))))))
+                 (stenel-doctor--render-buffer (concat header dyn)))))))))
 
-(provide 'emacs-speech-install)
-;;; emacs-speech-install.el ends here
+(provide 'stenel-install)
+;;; stenel-install.el ends here

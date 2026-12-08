@@ -1,15 +1,15 @@
 [package]
-name = "emacs-speech-core"
+name = "stenel-core"
 version = "0.1.0"
 edition = "2024"
-description = "Unified multi-mode Rust staticlib+rlib core engine for EmacsSpeechHelper (meeting v1 AEC3 + voice v2 Tap-Only/GTCRN, shared Silero VAD, shared Paraformer INT8 local ASR, cloud ASR, LLM corrector, short-path UDS IPC)"
+description = "Unified multi-mode Rust staticlib+rlib core engine for StenelHelper (mic v1 AEC3 + audio v2 Tap-Only/GTCRN, shared Silero VAD, shared Paraformer INT8 local ASR, cloud ASR, LLM corrector, short-path UDS IPC)"
 
 [lib]
-name = "emacs_speech_core"
+name = "stenel_core"
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
-# Meeting D1: Pure-Rust WebRTC AudioProcessing (48 kHz 3-band QMF + HPF + AEC3 + residual echo detector)
+# Mic D1: Pure-Rust WebRTC AudioProcessing (48 kHz 3-band QMF + HPF + AEC3 + residual echo detector)
 sonora = "0.3"
 # Hard real-time wait-free SPSC ring buffers for Core Audio IOProc callbacks
 rtrb = "0.4"

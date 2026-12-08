@@ -1320,7 +1320,7 @@ async fn execute_correction_http(
             Ok(content) => return Ok(content),
             Err(CorrectorHttpError::Transient(msg)) if attempt < max_attempts => {
                 eprintln!(
-                    "emacs-meeting-corrector: transient failure retrying ({attempt}/{max_attempts}, backoff={}ms): {msg}",
+                    "stenel-mic-corrector: transient failure retrying ({attempt}/{max_attempts}, backoff={}ms): {msg}",
                     CORRECTOR_RETRY_BACKOFF.as_millis()
                 );
                 tokio::select! {
@@ -1467,7 +1467,7 @@ impl CorrectorHandle {
 
         if let Some((evicted_seg, has_cloud, queue_len)) = evicted_log {
             eprintln!(
-                "emacs-meeting-corrector: queue overflow evicted oldest segment_id={evicted_seg} (queue_len={queue_len}, capacity={CORRECTOR_QUEUE_CAPACITY}, incoming={seg_for_ctx}, has_cloud_refinement={has_cloud})"
+                "stenel-mic-corrector: queue overflow evicted oldest segment_id={evicted_seg} (queue_len={queue_len}, capacity={CORRECTOR_QUEUE_CAPACITY}, incoming={seg_for_ctx}, has_cloud_refinement={has_cloud})"
             );
         }
 
@@ -1891,7 +1891,7 @@ impl CorrectorActor {
                                 }
                                 GuardrailVerdict::Rejected(reason) => {
                                     eprintln!(
-                                        "emacs-meeting-corrector: guardrail blocked {}: {reason:?}",
+                                        "stenel-mic-corrector: guardrail blocked {}: {reason:?}",
                                         outcome.segment_id
                                     );
                                     if emit_source_fallback(
@@ -1954,7 +1954,7 @@ impl CorrectorActor {
                         }
                         Err(CorrectorHttpError::BadRequest(message)) => {
                             eprintln!(
-                                "emacs-meeting-corrector: bad request after fallback (segment_id={}): {message}",
+                                "stenel-mic-corrector: bad request after fallback (segment_id={}): {message}",
                                 outcome.segment_id
                             );
                             let _ = event_tx.send(CorrectorEvent::Error {
@@ -1976,7 +1976,7 @@ impl CorrectorActor {
                             let cd_ms = retry_after_ms.unwrap_or(self.default_rate_limit_cooldown_ms);
                             record_cooldown(&self.cooldown_until_ms, cd_ms);
                             eprintln!(
-                                "emacs-meeting-corrector: rate limited (segment_id={}, cooldown_ms={cd_ms}): {message}",
+                                "stenel-mic-corrector: rate limited (segment_id={}, cooldown_ms={cd_ms}): {message}",
                                 outcome.segment_id
                             );
                             if emit_source_fallback(
@@ -1991,7 +1991,7 @@ impl CorrectorActor {
                         }
                         Err(CorrectorHttpError::Unreachable(message)) => {
                             eprintln!(
-                                "emacs-meeting-corrector: unreachable (segment_id={}): {message}",
+                                "stenel-mic-corrector: unreachable (segment_id={}): {message}",
                                 outcome.segment_id
                             );
                             if health != CorrectorHealth::Degraded {
@@ -2015,7 +2015,7 @@ impl CorrectorActor {
                         }
                         Err(CorrectorHttpError::Transient(message)) => {
                             eprintln!(
-                                "emacs-meeting-corrector: transient error exhausted retries (segment_id={}): {message}",
+                                "stenel-mic-corrector: transient error exhausted retries (segment_id={}): {message}",
                                 outcome.segment_id
                             );
                             if emit_source_fallback(
@@ -2132,7 +2132,7 @@ impl CorrectorActor {
                     })
                     .count();
                 eprintln!(
-                    "emacs-meeting-corrector: cancelled with {} unfinished item(s) ({cloud_count} with cloud refinement); flushing source fallbacks before exit",
+                    "stenel-mic-corrector: cancelled with {} unfinished item(s) ({cloud_count} with cloud refinement); flushing source fallbacks before exit",
                     flush_items.len()
                 );
             }

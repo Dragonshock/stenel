@@ -78,7 +78,7 @@ fn main() {
 
     println!("cargo:rustc-link-search=native={}", vendor_lib_dir.display());
     // Use `static:-bundle` so cargo tests / Rust binaries link the vendored archives
-    // directly while `libemacs_speech_core.a` (staticlib) avoids duplicating ~100 MB
+    // directly while `libstenel_core.a` (staticlib) avoids duplicating ~100 MB
     // of third-party archives already linked by the Swift app bundle build script.
     for lib in SHERPA_STATIC_LIBS {
         println!("cargo:rustc-link-lib=static:-bundle={lib}");

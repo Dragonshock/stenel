@@ -28,19 +28,19 @@ private let kDataSourceHeadphonesFourCC: UInt32 = 0x6864_706E
 private let kMinAudibleOutputVolume: Float32 = 0.005
 
 /// Zero-ARC, lock-free atomic UInt64 storage compatible with macOS 14.2+.
-private struct MeetingRTAtomicUInt64 {
+private struct MicRTAtomicUInt64 {
     let rawPtr: UnsafeMutableRawPointer
     let useSwiftAtomic: Bool
 
-    static func allocate(initial: UInt64 = 0) -> MeetingRTAtomicUInt64 {
+    static func allocate(initial: UInt64 = 0) -> MicRTAtomicUInt64 {
         if #available(macOS 15.0, *) {
             let ptr = UnsafeMutablePointer<Atomic<UInt64>>.allocate(capacity: 1)
             ptr.initialize(to: Atomic<UInt64>(initial))
-            return MeetingRTAtomicUInt64(rawPtr: UnsafeMutableRawPointer(ptr), useSwiftAtomic: true)
+            return MicRTAtomicUInt64(rawPtr: UnsafeMutableRawPointer(ptr), useSwiftAtomic: true)
         } else {
             let ptr = UnsafeMutablePointer<UInt64>.allocate(capacity: 1)
             ptr.initialize(to: initial)
-            return MeetingRTAtomicUInt64(rawPtr: UnsafeMutableRawPointer(ptr), useSwiftAtomic: false)
+            return MicRTAtomicUInt64(rawPtr: UnsafeMutableRawPointer(ptr), useSwiftAtomic: false)
         }
     }
 
@@ -85,19 +85,19 @@ private struct MeetingRTAtomicUInt64 {
 }
 
 /// Zero-ARC, lock-free atomic Bool storage compatible with macOS 14.2+.
-private struct MeetingRTAtomicBool {
+private struct MicRTAtomicBool {
     let rawPtr: UnsafeMutableRawPointer
     let useSwiftAtomic: Bool
 
-    static func allocate(initial: Bool = false) -> MeetingRTAtomicBool {
+    static func allocate(initial: Bool = false) -> MicRTAtomicBool {
         if #available(macOS 15.0, *) {
             let ptr = UnsafeMutablePointer<Atomic<Bool>>.allocate(capacity: 1)
             ptr.initialize(to: Atomic<Bool>(initial))
-            return MeetingRTAtomicBool(rawPtr: UnsafeMutableRawPointer(ptr), useSwiftAtomic: true)
+            return MicRTAtomicBool(rawPtr: UnsafeMutableRawPointer(ptr), useSwiftAtomic: true)
         } else {
             let ptr = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
             ptr.initialize(to: initial ? 1 : 0)
-            return MeetingRTAtomicBool(rawPtr: UnsafeMutableRawPointer(ptr), useSwiftAtomic: false)
+            return MicRTAtomicBool(rawPtr: UnsafeMutableRawPointer(ptr), useSwiftAtomic: false)
         }
     }
 
@@ -132,7 +132,7 @@ private struct MeetingRTAtomicBool {
 }
 
 /// Trivial value-type PCM encoding classification computed once off the RT thread.
-private enum MeetingSampleEncoding: UInt8 {
+private enum MicSampleEncoding: UInt8 {
     case float32LE = 0
     case float32BE = 1
     case float64LE = 2
@@ -149,7 +149,7 @@ private enum MeetingSampleEncoding: UInt8 {
     case int32BE = 13
 
     static func classify(_ asbd: AudioStreamBasicDescription)
-        -> (encoding: MeetingSampleEncoding, bytesPerSample: Int, isNonInterleaved: Bool, channels: Int)?
+        -> (encoding: MicSampleEncoding, bytesPerSample: Int, isNonInterleaved: Bool, channels: Int)?
     {
         guard asbd.mFormatID == kAudioFormatLinearPCM else { return nil }
         let channels = Int(asbd.mChannelsPerFrame)
@@ -206,24 +206,24 @@ private enum MeetingSampleEncoding: UInt8 {
 }
 
 /// Lock-free atomic telemetry & gating flags shared between RT IOProcs and `controlQueue`.
-/// Allocated once for the lifetime of `MeetingCaptureBridge`.
+/// Allocated once for the lifetime of `MicCaptureBridge`.
 private struct CaptureRTStats {
-    let farCallbackCount: MeetingRTAtomicUInt64
-    let farNonZeroBlocks: MeetingRTAtomicUInt64
-    let nearLastAboveFloorNs: MeetingRTAtomicUInt64
+    let farCallbackCount: MicRTAtomicUInt64
+    let farNonZeroBlocks: MicRTAtomicUInt64
+    let nearLastAboveFloorNs: MicRTAtomicUInt64
     /// True only when the default physical output is an unmuted, non-zero-volume physical
     /// speaker (not muted, not volume 0, not headphones/headset/virtual loopback).
     /// Read lock-freely by `farProcessTapIOProc` to gate silent/headphone reference to zero.
-    let farAcousticOutputAudible: MeetingRTAtomicBool
+    let farAcousticOutputAudible: MicRTAtomicBool
 
     static func allocate() -> UnsafeMutablePointer<CaptureRTStats> {
         let ptr = UnsafeMutablePointer<CaptureRTStats>.allocate(capacity: 1)
         ptr.initialize(
             to: CaptureRTStats(
-                farCallbackCount: MeetingRTAtomicUInt64.allocate(initial: 0),
-                farNonZeroBlocks: MeetingRTAtomicUInt64.allocate(initial: 0),
-                nearLastAboveFloorNs: MeetingRTAtomicUInt64.allocate(initial: 0),
-                farAcousticOutputAudible: MeetingRTAtomicBool.allocate(initial: false)
+                farCallbackCount: MicRTAtomicUInt64.allocate(initial: 0),
+                farNonZeroBlocks: MicRTAtomicUInt64.allocate(initial: 0),
+                nearLastAboveFloorNs: MicRTAtomicUInt64.allocate(initial: 0),
+                farAcousticOutputAudible: MicRTAtomicBool.allocate(initial: false)
             )
         )
         return ptr
@@ -255,7 +255,7 @@ private struct NearIOContext {
     let buffersByteOffset: Int
     let sampleRate: UInt32
     let generation: UInt32
-    let encoding: MeetingSampleEncoding
+    let encoding: MicSampleEncoding
     let bytesPerSample: Int
 }
 
@@ -272,14 +272,14 @@ private struct FarIOContext {
     let buffersByteOffset: Int
     let sampleRate: UInt32
     let generation: UInt32
-    let encoding: MeetingSampleEncoding
+    let encoding: MicSampleEncoding
     let bytesPerSample: Int
 }
 
 // MARK: - Hard Real-Time Decoding Helpers (Zero Allocation / Zero Lock / Zero ARC)
 
 @inline(__always)
-private nonisolated func meetingClampUnit(_ v: Float) -> Float {
+private nonisolated func micClampUnit(_ v: Float) -> Float {
     if v >= -1.0 && v <= 1.0 {
         return v
     } else if v > 1.0 {
@@ -292,22 +292,22 @@ private nonisolated func meetingClampUnit(_ v: Float) -> Float {
 }
 
 @inline(__always)
-private nonisolated func meetingDecodeSample(
+private nonisolated func micDecodeSample(
     _ base: UnsafeRawPointer,
     byteOffset: Int,
-    encoding: MeetingSampleEncoding
+    encoding: MicSampleEncoding
 ) -> Float {
     switch encoding {
     case .float32LE:
-        return meetingClampUnit(base.loadUnaligned(fromByteOffset: byteOffset, as: Float.self))
+        return micClampUnit(base.loadUnaligned(fromByteOffset: byteOffset, as: Float.self))
     case .float32BE:
         let bits = UInt32(bigEndian: base.loadUnaligned(fromByteOffset: byteOffset, as: UInt32.self))
-        return meetingClampUnit(Float(bitPattern: bits))
+        return micClampUnit(Float(bitPattern: bits))
     case .float64LE:
-        return meetingClampUnit(Float(base.loadUnaligned(fromByteOffset: byteOffset, as: Double.self)))
+        return micClampUnit(Float(base.loadUnaligned(fromByteOffset: byteOffset, as: Double.self)))
     case .float64BE:
         let bits = UInt64(bigEndian: base.loadUnaligned(fromByteOffset: byteOffset, as: UInt64.self))
-        return meetingClampUnit(Float(Double(bitPattern: bits)))
+        return micClampUnit(Float(Double(bitPattern: bits)))
     case .int16LE:
         let v = base.loadUnaligned(fromByteOffset: byteOffset, as: Int16.self)
         return Float(v) * (1.0 / 32768.0)
@@ -342,7 +342,7 @@ private nonisolated func meetingDecodeSample(
 }
 
 @inline(__always)
-private nonisolated func meetingExtractTimestamp(
+private nonisolated func micExtractTimestamp(
     inputTime: UnsafePointer<AudioTimeStamp>,
     nowTime: UnsafePointer<AudioTimeStamp>
 ) -> (hostTimeNs: UInt64, sampleTime: Double) {
@@ -380,7 +380,7 @@ private nonisolated func meetingExtractTimestamp(
 }
 
 @inline(__always)
-private nonisolated func meetingRawAudioBuffers(
+private nonisolated func micRawAudioBuffers(
     _ list: UnsafePointer<AudioBufferList>,
     buffersByteOffset: Int
 ) -> (UnsafePointer<AudioBuffer>, Int) {
@@ -405,7 +405,7 @@ private nonisolated func nearPhysicalMicIOProc(
     guard let clientData = inClientData else { return noErr }
     let ctx = clientData.assumingMemoryBound(to: NearIOContext.self).pointee
 
-    let (buffers, bufCount) = meetingRawAudioBuffers(inInputData, buffersByteOffset: ctx.buffersByteOffset)
+    let (buffers, bufCount) = micRawAudioBuffers(inInputData, buffersByteOffset: ctx.buffersByteOffset)
     guard bufCount > 0 else { return noErr }
 
     let bps = ctx.bytesPerSample
@@ -430,7 +430,7 @@ private nonisolated func nearPhysicalMicIOProc(
         return noErr
     }
 
-    let (baseHostNs, baseSampleTime) = meetingExtractTimestamp(inputTime: inInputTime, nowTime: inNow)
+    let (baseHostNs, baseSampleTime) = micExtractTimestamp(inputTime: inInputTime, nowTime: inNow)
     let scratch = ctx.monoScratch
     let capacity = ctx.scratchCapacity
     let enc = ctx.encoding
@@ -448,7 +448,7 @@ private nonisolated func nearPhysicalMicIOProc(
                 let src = UnsafeRawPointer(rawBase)
                 let baseByte = frameOffset * 4
                 for i in 0..<chunkFrames {
-                    let s = meetingClampUnit(src.loadUnaligned(fromByteOffset: baseByte + i * 4, as: Float.self))
+                    let s = micClampUnit(src.loadUnaligned(fromByteOffset: baseByte + i * 4, as: Float.self))
                     scratch[i] = s
                     sumSq += s * s
                 }
@@ -456,7 +456,7 @@ private nonisolated func nearPhysicalMicIOProc(
                 let src = UnsafeRawPointer(rawBase)
                 let baseByte = frameOffset * bps
                 for i in 0..<chunkFrames {
-                    let s = meetingDecodeSample(src, byteOffset: baseByte + i * bps, encoding: enc)
+                    let s = micDecodeSample(src, byteOffset: baseByte + i * bps, encoding: enc)
                     scratch[i] = s
                     sumSq += s * s
                 }
@@ -469,7 +469,7 @@ private nonisolated func nearPhysicalMicIOProc(
                     var acc: Float = 0.0
                     var off = rowByte
                     for _ in 0..<ch {
-                        acc += meetingDecodeSample(src, byteOffset: off, encoding: enc)
+                        acc += micDecodeSample(src, byteOffset: off, encoding: enc)
                         off += bps
                     }
                     let s = acc * invCh
@@ -491,7 +491,7 @@ private nonisolated func nearPhysicalMicIOProc(
                 if ch == 1 && enc == .float32LE {
                     let baseByte = frameOffset * 4
                     for i in 0..<chunkFrames {
-                        scratch[i] += meetingClampUnit(src.loadUnaligned(fromByteOffset: baseByte + i * 4, as: Float.self))
+                        scratch[i] += micClampUnit(src.loadUnaligned(fromByteOffset: baseByte + i * 4, as: Float.self))
                     }
                 } else {
                     let frameStride = ch * bps
@@ -499,7 +499,7 @@ private nonisolated func nearPhysicalMicIOProc(
                     for i in 0..<chunkFrames {
                         var off = rowByte
                         for _ in 0..<ch {
-                            scratch[i] += meetingDecodeSample(src, byteOffset: off, encoding: enc)
+                            scratch[i] += micDecodeSample(src, byteOffset: off, encoding: enc)
                             off += bps
                         }
                         rowByte += frameStride
@@ -527,7 +527,7 @@ private nonisolated func nearPhysicalMicIOProc(
             ctx.stats.pointee.nearLastAboveFloorNs.store(chunkHostNs)
         }
 
-        es_audio_push_meeting_near(
+        stenel_audio_push_mic_near(
             ctx.coreHandle,
             scratch,
             UInt32(chunkFrames),
@@ -555,7 +555,7 @@ private nonisolated func farProcessTapIOProc(
     guard let clientData = inClientData else { return noErr }
     let ctx = clientData.assumingMemoryBound(to: FarIOContext.self).pointee
 
-    let (buffers, bufCount) = meetingRawAudioBuffers(inInputData, buffersByteOffset: ctx.buffersByteOffset)
+    let (buffers, bufCount) = micRawAudioBuffers(inInputData, buffersByteOffset: ctx.buffersByteOffset)
     guard bufCount > 0 else { return noErr }
 
     let bps = ctx.bytesPerSample
@@ -578,7 +578,7 @@ private nonisolated func farProcessTapIOProc(
     }
     guard totalFrames > 0 else { return noErr }
 
-    let (baseHostNs, baseSampleTime) = meetingExtractTimestamp(inputTime: inInputTime, nowTime: inNow)
+    let (baseHostNs, baseSampleTime) = micExtractTimestamp(inputTime: inInputTime, nowTime: inNow)
     let left = ctx.leftScratch
     let right = ctx.rightScratch
     let capacity = ctx.scratchCapacity
@@ -603,7 +603,7 @@ private nonisolated func farProcessTapIOProc(
                 chunkHostNs = baseHostNs &+ UInt64((Double(frameOffset) * 1_000_000_000.0) / srDouble)
                 chunkSampleTime = baseSampleTime + Double(frameOffset)
             }
-            es_audio_push_meeting_far(
+            stenel_audio_push_mic_far(
                 ctx.coreHandle,
                 zeroPtr,
                 zeroPtr,
@@ -632,8 +632,8 @@ private nonisolated func farProcessTapIOProc(
                 let baseByte = frameOffset * 4
                 for i in 0..<chunkFrames {
                     let off = baseByte + i * 4
-                    let l = meetingClampUnit(src0.loadUnaligned(fromByteOffset: off, as: Float.self))
-                    let r = meetingClampUnit(src1.loadUnaligned(fromByteOffset: off, as: Float.self))
+                    let l = micClampUnit(src0.loadUnaligned(fromByteOffset: off, as: Float.self))
+                    let r = micClampUnit(src1.loadUnaligned(fromByteOffset: off, as: Float.self))
                     left[i] = l
                     right[i] = r
                     if l != 0.0 || r != 0.0 { blockHasNonZero = true }
@@ -642,8 +642,8 @@ private nonisolated func farProcessTapIOProc(
                 let baseByte = frameOffset * bps
                 for i in 0..<chunkFrames {
                     let off = baseByte + i * bps
-                    let l = meetingDecodeSample(src0, byteOffset: off, encoding: enc)
-                    let r = meetingDecodeSample(src1, byteOffset: off, encoding: enc)
+                    let l = micDecodeSample(src0, byteOffset: off, encoding: enc)
+                    let r = micDecodeSample(src1, byteOffset: off, encoding: enc)
                     left[i] = l
                     right[i] = r
                     if l != 0.0 || r != 0.0 { blockHasNonZero = true }
@@ -656,8 +656,8 @@ private nonisolated func farProcessTapIOProc(
                 let baseByte = frameOffset * 8
                 for i in 0..<chunkFrames {
                     let off = baseByte + i * 8
-                    let l = meetingClampUnit(src0.loadUnaligned(fromByteOffset: off, as: Float.self))
-                    let r = meetingClampUnit(src0.loadUnaligned(fromByteOffset: off + 4, as: Float.self))
+                    let l = micClampUnit(src0.loadUnaligned(fromByteOffset: off, as: Float.self))
+                    let r = micClampUnit(src0.loadUnaligned(fromByteOffset: off + 4, as: Float.self))
                     left[i] = l
                     right[i] = r
                     if l != 0.0 || r != 0.0 { blockHasNonZero = true }
@@ -665,8 +665,8 @@ private nonisolated func farProcessTapIOProc(
             } else {
                 var rowByte = frameOffset * stride0
                 for i in 0..<chunkFrames {
-                    let l = meetingDecodeSample(src0, byteOffset: rowByte, encoding: enc)
-                    let r = meetingDecodeSample(src0, byteOffset: rowByte + bps, encoding: enc)
+                    let l = micDecodeSample(src0, byteOffset: rowByte, encoding: enc)
+                    let r = micDecodeSample(src0, byteOffset: rowByte + bps, encoding: enc)
                     left[i] = l
                     right[i] = r
                     if l != 0.0 || r != 0.0 { blockHasNonZero = true }
@@ -680,14 +680,14 @@ private nonisolated func farProcessTapIOProc(
             if enc == .float32LE {
                 let baseByte = frameOffset * 4
                 for i in 0..<chunkFrames {
-                    let s = meetingClampUnit(src0.loadUnaligned(fromByteOffset: baseByte + i * 4, as: Float.self))
+                    let s = micClampUnit(src0.loadUnaligned(fromByteOffset: baseByte + i * 4, as: Float.self))
                     left[i] = s
                     if s != 0.0 { blockHasNonZero = true }
                 }
             } else {
                 let baseByte = frameOffset * bps
                 for i in 0..<chunkFrames {
-                    let s = meetingDecodeSample(src0, byteOffset: baseByte + i * bps, encoding: enc)
+                    let s = micDecodeSample(src0, byteOffset: baseByte + i * bps, encoding: enc)
                     left[i] = s
                     if s != 0.0 { blockHasNonZero = true }
                 }
@@ -705,7 +705,7 @@ private nonisolated func farProcessTapIOProc(
             chunkSampleTime = baseSampleTime + Double(frameOffset)
         }
 
-        es_audio_push_meeting_far(
+        stenel_audio_push_mic_far(
             ctx.coreHandle,
             UnsafePointer(left),
             rightOutPtr,
@@ -729,7 +729,7 @@ private nonisolated func farProcessTapIOProc(
 
 // MARK: - Core Audio Property Query Helpers (Control Queue Only)
 
-private func meetingMakePropertyAddress(
+private func micMakePropertyAddress(
     _ selector: AudioObjectPropertySelector,
     scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal,
     element: AudioObjectPropertyElement = kAudioObjectPropertyElementMain
@@ -737,14 +737,14 @@ private func meetingMakePropertyAddress(
     AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: element)
 }
 
-private func meetingReadProperty<T>(
+private func micReadProperty<T>(
     _ objectID: AudioObjectID,
     selector: AudioObjectPropertySelector,
     scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal,
     element: AudioObjectPropertyElement = kAudioObjectPropertyElementMain,
     defaultValue: T
 ) -> T? {
-    var addr = meetingMakePropertyAddress(selector, scope: scope, element: element)
+    var addr = micMakePropertyAddress(selector, scope: scope, element: element)
     guard AudioObjectHasProperty(objectID, &addr) else { return nil }
     var value = defaultValue
     var size = UInt32(MemoryLayout<T>.size)
@@ -754,13 +754,13 @@ private func meetingReadProperty<T>(
     return status == noErr ? value : nil
 }
 
-private func meetingReadPropertyArray<T>(
+private func micReadPropertyArray<T>(
     _ objectID: AudioObjectID,
     selector: AudioObjectPropertySelector,
     scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal,
     element: AudioObjectPropertyElement = kAudioObjectPropertyElementMain
 ) -> [T] {
-    var addr = meetingMakePropertyAddress(selector, scope: scope, element: element)
+    var addr = micMakePropertyAddress(selector, scope: scope, element: element)
     guard AudioObjectHasProperty(objectID, &addr) else { return [] }
     var dataSize: UInt32 = 0
     guard AudioObjectGetPropertyDataSize(objectID, &addr, 0, nil, &dataSize) == noErr,
@@ -788,13 +788,13 @@ private func meetingReadPropertyArray<T>(
     }
 }
 
-private func meetingReadCFStringProperty(
+private func micReadCFStringProperty(
     _ objectID: AudioObjectID,
     selector: AudioObjectPropertySelector,
     scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal,
     element: AudioObjectPropertyElement = kAudioObjectPropertyElementMain
 ) -> String? {
-    var addr = meetingMakePropertyAddress(selector, scope: scope, element: element)
+    var addr = micMakePropertyAddress(selector, scope: scope, element: element)
     guard AudioObjectHasProperty(objectID, &addr) else { return nil }
     var unmanagedRef: Unmanaged<CFString>?
     var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
@@ -805,16 +805,16 @@ private func meetingReadCFStringProperty(
     return cfStr as String
 }
 
-// MARK: - MeetingCaptureBridge (Physical Mic HAL + Process Tap Far Reference)
+// MARK: - MicCaptureBridge (Physical Mic HAL + Process Tap Far Reference)
 
-/// Thin macOS 14.2+ Core Audio capture bridge for Meeting Mode managing:
+/// Thin macOS 14.2+ Core Audio capture bridge for Mic Mode managing:
 ///   1. Physical microphone HAL input (master clock, no VPIO);
 ///   2. System speaker Process Tap in an isolated Tap-only private aggregate device
 ///      (AEC3 reverse reference only, never transcribed);
 ///   3. Real physical output & input latency queries;
 ///   4. Asynchronous GCD topology listeners with 150 ms debounced hot-rebuild;
 ///   5. Microphone TCC authorization and 3-condition Process Tap silent-zero detection.
-final class MeetingCaptureBridge: @unchecked Sendable {
+final class MicCaptureBridge: @unchecked Sendable {
     private enum ListenerGroup {
         case near
         case farOutput
@@ -827,7 +827,7 @@ final class MeetingCaptureBridge: @unchecked Sendable {
     }
 
     private static let selfBundleID: String =
-        Bundle.main.bundleIdentifier ?? "com.dragonshock.emacs-speech.helper"
+        Bundle.main.bundleIdentifier ?? "com.dragonshock.stenel.helper"
     private static let rebuildDebounceInterval: DispatchTimeInterval = .milliseconds(150)
     private static let tccPollInterval: DispatchTimeInterval = .milliseconds(500)
     private static let tccSilentZeroThresholdNs: UInt64 = 3_000_000_000
@@ -835,13 +835,13 @@ final class MeetingCaptureBridge: @unchecked Sendable {
 
     /// Serial queue owning all Core Audio lifecycle mutations and state.
     private let controlQueue = DispatchQueue(
-        label: "com.dragonshock.emacs-speech.helper.meeting-control",
+        label: "com.dragonshock.stenel.helper.mic-control",
         qos: .userInitiated
     )
     /// Dedicated queue receiving Core Audio HAL property listener blocks so
     /// listener removal on `controlQueue` can never deadlock against `HALB_Mutex`.
     private let listenerQueue = DispatchQueue(
-        label: "com.dragonshock.emacs-speech.helper.meeting-hal-listener",
+        label: "com.dragonshock.stenel.helper.mic-hal-listener",
         qos: .utility
     )
 
@@ -853,7 +853,7 @@ final class MeetingCaptureBridge: @unchecked Sendable {
     private var isShuttingDown = false
     private var isCapturing = false
     private var micAuthRequestInFlight = false
-    private var currentMicStatus: Int32 = ES_TCC_MIC_UNKNOWN
+    private var currentMicStatus: Int32 = STENEL_TCC_MIC_UNKNOWN
     private var generation: UInt32 = 0
     private var activityToken: NSObjectProtocol?
 
@@ -905,7 +905,7 @@ final class MeetingCaptureBridge: @unchecked Sendable {
         CaptureRTStats.deallocate(rtStats)
     }
 
-    // MARK: - Asynchronous Entry Points (Invoked from SpeechAudioCoordinator)
+    // MARK: - Asynchronous Entry Points (Invoked from StenelAudioCoordinator)
 
     func requestStartCapture() {
         controlQueue.async { [weak self] in
@@ -921,7 +921,7 @@ final class MeetingCaptureBridge: @unchecked Sendable {
 
     /// Synchronously stops capture AND synchronously removes ALL input/output HAL property
     /// listeners and wake observer without marking the bridge permanently shut down.
-    /// Enforces ADV-06: switching `meeting -> voice` within the 60 s warm window leaves
+    /// Enforces ADV-06: switching `mic -> audio-tap` within the 60 s warm window leaves
     /// zero microphone HAL listeners or AVCaptureDevice callbacks active.
     func stopForModeSwitchSynchronously() {
         controlQueue.sync {
@@ -942,7 +942,7 @@ final class MeetingCaptureBridge: @unchecked Sendable {
 
     /// Synchronously stops all Core Audio IOProcs, removes all HAL listeners, destroys
     /// Process Tap / aggregate devices, releases App Nap assertion, and detaches `coreHandle`
-    /// so Rust can safely execute `es_core_destroy` with zero concurrent `es_audio_push_*`.
+    /// so Rust can safely execute `stenel_core_destroy` with zero concurrent `stenel_audio_push_*`.
     func stopCaptureSynchronously() {
         controlQueue.sync {
             isShuttingDown = true
@@ -957,7 +957,7 @@ final class MeetingCaptureBridge: @unchecked Sendable {
         guard activityToken == nil else { return }
         activityToken = ProcessInfo.processInfo.beginActivity(
             options: [.userInitiated, .latencyCritical, .idleSystemSleepDisabled],
-            reason: "Live meeting microphone and echo-reference capture"
+            reason: "Live microphone and echo-reference capture"
         )
     }
 
@@ -984,24 +984,24 @@ final class MeetingCaptureBridge: @unchecked Sendable {
         let authStatus = AVCaptureDevice.authorizationStatus(for: .audio)
         switch authStatus {
         case .authorized:
-            currentMicStatus = ES_TCC_MIC_GRANTED
-            es_audio_report_tcc(handle, ES_TCC_MIC_GRANTED, 0, nil)
+            currentMicStatus = STENEL_TCC_MIC_GRANTED
+            stenel_audio_report_tcc(handle, STENEL_TCC_MIC_GRANTED, 0, nil)
             buildAndStartAudioPipelineOnControlQueue()
 
         case .denied, .restricted:
-            currentMicStatus = ES_TCC_MIC_DENIED
+            currentMicStatus = STENEL_TCC_MIC_DENIED
             isCapturing = false
             releaseActivityAssertionOnControlQueue()
-            es_audio_report_tcc(handle, ES_TCC_MIC_DENIED, 0, nil)
+            stenel_audio_report_tcc(handle, STENEL_TCC_MIC_DENIED, 0, nil)
             reportError(
                 code: "tcc_mic_denied",
                 fatal: true,
-                message: "麦克风权限被拒绝，请在系统设置「隐私与安全性 → 麦克风」中允许 Emacs Speech Helper"
+                message: "麦克风权限被拒绝，请在系统设置「隐私与安全性 → 麦克风」中允许 Stenel Helper"
             )
 
         case .notDetermined:
-            currentMicStatus = ES_TCC_MIC_UNKNOWN
-            es_audio_report_tcc(handle, ES_TCC_MIC_UNKNOWN, 0, nil)
+            currentMicStatus = STENEL_TCC_MIC_UNKNOWN
+            stenel_audio_report_tcc(handle, STENEL_TCC_MIC_UNKNOWN, 0, nil)
             guard !micAuthRequestInFlight else { return }
             micAuthRequestInFlight = true
             DispatchQueue.main.async { [weak self] in
@@ -1013,20 +1013,20 @@ final class MeetingCaptureBridge: @unchecked Sendable {
                         // ADV-07: re-check shutdown and coreHandle inside controlQueue to prevent UAF.
                         guard !self.isShuttingDown, let activeHandle = self.coreHandle else { return }
                         if granted {
-                            self.currentMicStatus = ES_TCC_MIC_GRANTED
-                            es_audio_report_tcc(activeHandle, ES_TCC_MIC_GRANTED, 0, nil)
+                            self.currentMicStatus = STENEL_TCC_MIC_GRANTED
+                            stenel_audio_report_tcc(activeHandle, STENEL_TCC_MIC_GRANTED, 0, nil)
                             if self.isCapturing {
                                 self.buildAndStartAudioPipelineOnControlQueue()
                             }
                         } else {
-                            self.currentMicStatus = ES_TCC_MIC_DENIED
+                            self.currentMicStatus = STENEL_TCC_MIC_DENIED
                             self.isCapturing = false
                             self.releaseActivityAssertionOnControlQueue()
-                            es_audio_report_tcc(activeHandle, ES_TCC_MIC_DENIED, 0, nil)
+                            stenel_audio_report_tcc(activeHandle, STENEL_TCC_MIC_DENIED, 0, nil)
                             self.reportError(
                                 code: "tcc_mic_denied",
                                 fatal: true,
-                                message: "麦克风权限被拒绝，请在系统设置「隐私与安全性 → 麦克风」中允许 Emacs Speech Helper"
+                                message: "麦克风权限被拒绝，请在系统设置「隐私与安全性 → 麦克风」中允许 Stenel Helper"
                             )
                         }
                     }
@@ -1034,10 +1034,10 @@ final class MeetingCaptureBridge: @unchecked Sendable {
             }
 
         @unknown default:
-            currentMicStatus = ES_TCC_MIC_DENIED
+            currentMicStatus = STENEL_TCC_MIC_DENIED
             isCapturing = false
             releaseActivityAssertionOnControlQueue()
-            es_audio_report_tcc(handle, ES_TCC_MIC_DENIED, 0, nil)
+            stenel_audio_report_tcc(handle, STENEL_TCC_MIC_DENIED, 0, nil)
             reportError(
                 code: "tcc_mic_denied",
                 fatal: true,
@@ -1107,7 +1107,7 @@ final class MeetingCaptureBridge: @unchecked Sendable {
             deviceID: nearDeviceID,
             scope: kAudioObjectPropertyScopeInput
         )
-        es_audio_update_meeting_latencies(
+        stenel_audio_update_mic_latencies(
             handle,
             outTotalNs,
             inTotalNs,
@@ -1151,7 +1151,7 @@ final class MeetingCaptureBridge: @unchecked Sendable {
         silentZeroStartNs = 0
         if tapSilentZeroSuspected {
             tapSilentZeroSuspected = false
-            es_audio_report_tcc(handle, currentMicStatus, 0, nil)
+            stenel_audio_report_tcc(handle, currentMicStatus, 0, nil)
         }
 
         // Capture output/far snapshots and install output listeners AFTER AudioDeviceStart.
@@ -1171,7 +1171,7 @@ final class MeetingCaptureBridge: @unchecked Sendable {
         silentZeroStartNs = 0
         if tapSilentZeroSuspected {
             tapSilentZeroSuspected = false
-            es_audio_report_tcc(handle, currentMicStatus, 0, nil)
+            stenel_audio_report_tcc(handle, currentMicStatus, 0, nil)
         }
 
         // 1. Physical microphone HAL input (mandatory master clock, never VPIO).
@@ -1247,7 +1247,7 @@ final class MeetingCaptureBridge: @unchecked Sendable {
         }
 
         guard let asbd = queryInputVirtualFormat(deviceID: inputDev),
-              let fmt = MeetingSampleEncoding.classify(asbd)
+              let fmt = MicSampleEncoding.classify(asbd)
         else {
             reportError(
                 code: "audio_device_error",
@@ -1259,7 +1259,7 @@ final class MeetingCaptureBridge: @unchecked Sendable {
 
         var nominalSR = asbd.mSampleRate
         if nominalSR <= 0 {
-            nominalSR = meetingReadProperty(
+            nominalSR = micReadProperty(
                 inputDev,
                 selector: kAudioDevicePropertyNominalSampleRate,
                 defaultValue: Float64(0)
@@ -1318,7 +1318,7 @@ final class MeetingCaptureBridge: @unchecked Sendable {
         var pid = getpid()
         var objID: AudioObjectID = kAudioObjectUnknown
         var dataSize = UInt32(MemoryLayout<AudioObjectID>.size)
-        var addr = meetingMakePropertyAddress(kAudioHardwarePropertyTranslatePIDToProcessObject)
+        var addr = micMakePropertyAddress(kAudioHardwarePropertyTranslatePIDToProcessObject)
         let status = AudioObjectGetPropertyData(
             AudioObjectID(kAudioObjectSystemObject),
             &addr,
@@ -1339,7 +1339,7 @@ final class MeetingCaptureBridge: @unchecked Sendable {
     ) {
         let selfObjects = resolveSelfProcessObjectIDs()
         let tapDesc = CATapDescription(stereoGlobalTapButExcludeProcesses: selfObjects)
-        tapDesc.name = "EmacsSpeechMeetingFarRef"
+        tapDesc.name = "StenelMicFarRef"
         if #available(macOS 26.0, *) {
             tapDesc.bundleIDs = [Self.selfBundleID]
         }
@@ -1361,15 +1361,15 @@ final class MeetingCaptureBridge: @unchecked Sendable {
         }
         tapID = newTapID
 
-        let tapUID = meetingReadCFStringProperty(newTapID, selector: kAudioTapPropertyUID)
+        let tapUID = micReadCFStringProperty(newTapID, selector: kAudioTapPropertyUID)
             ?? tapDesc.uuid.uuidString
 
-        guard let tapASBD = meetingReadProperty(
+        guard let tapASBD = micReadProperty(
             newTapID,
             selector: kAudioTapPropertyFormat,
             defaultValue: AudioStreamBasicDescription()
         ),
-            let fmt = MeetingSampleEncoding.classify(tapASBD)
+            let fmt = MicSampleEncoding.classify(tapASBD)
         else {
             reportError(
                 code: "audio_device_error",
@@ -1381,13 +1381,13 @@ final class MeetingCaptureBridge: @unchecked Sendable {
         }
 
         // Isolated Tap-only private aggregate device (never mixes physical mic).
-        let aggUID = "com.dragonshock.emacs-speech.helper.meeting-tap-agg.\(UUID().uuidString)"
+        let aggUID = "com.dragonshock.stenel.helper.mic-tap-agg.\(UUID().uuidString)"
         let subTapConfig: [String: Any] = [
             kAudioSubTapUIDKey: tapUID,
             kAudioSubTapDriftCompensationKey: 1,
         ]
         let aggDesc: [String: Any] = [
-            kAudioAggregateDeviceNameKey: "EmacsSpeechMeetingTapAggregate",
+            kAudioAggregateDeviceNameKey: "StenelMicTapAggregate",
             kAudioAggregateDeviceUIDKey: aggUID,
             kAudioAggregateDeviceIsPrivateKey: 1,
             kAudioAggregateDeviceTapAutoStartKey: 0,
@@ -1409,7 +1409,7 @@ final class MeetingCaptureBridge: @unchecked Sendable {
 
         var nominalSR = tapASBD.mSampleRate
         if nominalSR <= 0 {
-            nominalSR = meetingReadProperty(
+            nominalSR = micReadProperty(
                 newAggID,
                 selector: kAudioDevicePropertyNominalSampleRate,
                 defaultValue: Float64(0)
@@ -1546,7 +1546,7 @@ final class MeetingCaptureBridge: @unchecked Sendable {
 
     private func captureNearSnapshotsOnControlQueue() {
         snapshotNearDeviceID = nearDeviceID
-        snapshotNearSampleRate = meetingReadProperty(
+        snapshotNearSampleRate = micReadProperty(
             nearDeviceID,
             selector: kAudioDevicePropertyNominalSampleRate,
             defaultValue: Float64(0)
@@ -1560,7 +1560,7 @@ final class MeetingCaptureBridge: @unchecked Sendable {
     private func captureFarOutputSnapshotsOnControlQueue() {
         snapshotOutDeviceID = realOutputDeviceID
         snapshotOutSampleRate = (realOutputDeviceID != kAudioObjectUnknown)
-            ? (meetingReadProperty(
+            ? (micReadProperty(
                 realOutputDeviceID,
                 selector: kAudioDevicePropertyNominalSampleRate,
                 defaultValue: Float64(0)
@@ -1571,7 +1571,7 @@ final class MeetingCaptureBridge: @unchecked Sendable {
             scope: kAudioObjectPropertyScopeOutput
         )
         snapshotFarAggSampleRate = (farAggregateID != kAudioObjectUnknown)
-            ? (meetingReadProperty(
+            ? (micReadProperty(
                 farAggregateID,
                 selector: kAudioDevicePropertyNominalSampleRate,
                 defaultValue: Float64(0)
@@ -1809,7 +1809,7 @@ final class MeetingCaptureBridge: @unchecked Sendable {
 
     private func handleNearSampleRateChangedOnControlQueue(deviceID: AudioObjectID) {
         guard isCapturing && !isShuttingDown && coreHandle != nil && deviceID == nearDeviceID else { return }
-        guard let cur = meetingReadProperty(
+        guard let cur = micReadProperty(
             deviceID,
             selector: kAudioDevicePropertyNominalSampleRate,
             defaultValue: Float64(0)
@@ -1827,7 +1827,7 @@ final class MeetingCaptureBridge: @unchecked Sendable {
 
     private func handleNearAliveChangedOnControlQueue(deviceID: AudioObjectID) {
         guard isCapturing && !isShuttingDown && coreHandle != nil && deviceID == nearDeviceID else { return }
-        let alive = meetingReadProperty(
+        let alive = micReadProperty(
             deviceID,
             selector: kAudioDevicePropertyDeviceIsAlive,
             defaultValue: UInt32(1)
@@ -1846,7 +1846,7 @@ final class MeetingCaptureBridge: @unchecked Sendable {
 
     private func handleOutputSampleRateChangedOnControlQueue(deviceID: AudioObjectID) {
         guard isCapturing && !isShuttingDown && coreHandle != nil && deviceID == realOutputDeviceID else { return }
-        guard let cur = meetingReadProperty(
+        guard let cur = micReadProperty(
             deviceID,
             selector: kAudioDevicePropertyNominalSampleRate,
             defaultValue: Float64(0)
@@ -1868,7 +1868,7 @@ final class MeetingCaptureBridge: @unchecked Sendable {
 
     private func handleOutputAliveChangedOnControlQueue(deviceID: AudioObjectID) {
         guard isCapturing && !isShuttingDown && coreHandle != nil && deviceID == realOutputDeviceID else { return }
-        let alive = meetingReadProperty(
+        let alive = micReadProperty(
             deviceID,
             selector: kAudioDevicePropertyDeviceIsAlive,
             defaultValue: UInt32(1)
@@ -1880,7 +1880,7 @@ final class MeetingCaptureBridge: @unchecked Sendable {
 
     private func handleFarAggSampleRateChangedOnControlQueue(deviceID: AudioObjectID) {
         guard isCapturing && !isShuttingDown && coreHandle != nil && deviceID == farAggregateID else { return }
-        guard let cur = meetingReadProperty(
+        guard let cur = micReadProperty(
             deviceID,
             selector: kAudioDevicePropertyNominalSampleRate,
             defaultValue: Float64(0)
@@ -1891,7 +1891,7 @@ final class MeetingCaptureBridge: @unchecked Sendable {
 
     private func handleFarAggAliveChangedOnControlQueue(deviceID: AudioObjectID) {
         guard isCapturing && !isShuttingDown && coreHandle != nil && deviceID == farAggregateID else { return }
-        let alive = meetingReadProperty(
+        let alive = micReadProperty(
             deviceID,
             selector: kAudioDevicePropertyDeviceIsAlive,
             defaultValue: UInt32(1)
@@ -1908,7 +1908,7 @@ final class MeetingCaptureBridge: @unchecked Sendable {
         element: AudioObjectPropertyElement = kAudioObjectPropertyElementMain,
         onControlQueue handler: @escaping @Sendable () -> Void
     ) {
-        var address = meetingMakePropertyAddress(selector, scope: scope, element: element)
+        var address = micMakePropertyAddress(selector, scope: scope, element: element)
         guard AudioObjectHasProperty(objectID, &address) else { return }
 
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
@@ -1966,7 +1966,7 @@ final class MeetingCaptureBridge: @unchecked Sendable {
     // MARK: - Device, Format & Real Hardware+Stream Latency Queries
 
     private func queryDefaultDevice(selector: AudioObjectPropertySelector) -> AudioObjectID {
-        meetingReadProperty(
+        micReadProperty(
             AudioObjectID(kAudioObjectSystemObject),
             selector: selector,
             defaultValue: AudioObjectID(kAudioObjectUnknown)
@@ -1978,7 +1978,7 @@ final class MeetingCaptureBridge: @unchecked Sendable {
         scope: AudioObjectPropertyScope
     ) -> Int {
         guard deviceID != kAudioObjectUnknown else { return 0 }
-        var addr = meetingMakePropertyAddress(kAudioDevicePropertyStreamConfiguration, scope: scope)
+        var addr = micMakePropertyAddress(kAudioDevicePropertyStreamConfiguration, scope: scope)
         guard AudioObjectHasProperty(deviceID, &addr) else { return 0 }
         var dataSize: UInt32 = 0
         guard AudioObjectGetPropertyDataSize(deviceID, &addr, 0, nil, &dataSize) == noErr,
@@ -2008,14 +2008,14 @@ final class MeetingCaptureBridge: @unchecked Sendable {
         deviceID: AudioObjectID,
         scope: AudioObjectPropertyScope
     ) -> AudioObjectID? {
-        let streams: [AudioObjectID] = meetingReadPropertyArray(
+        let streams: [AudioObjectID] = micReadPropertyArray(
             deviceID,
             selector: kAudioDevicePropertyStreams,
             scope: scope
         )
         guard !streams.isEmpty else { return nil }
         for streamID in streams {
-            let active = meetingReadProperty(
+            let active = micReadProperty(
                 streamID,
                 selector: kAudioStreamPropertyIsActive,
                 scope: kAudioObjectPropertyScopeGlobal,
@@ -2030,7 +2030,7 @@ final class MeetingCaptureBridge: @unchecked Sendable {
 
     private func queryInputVirtualFormat(deviceID: AudioObjectID) -> AudioStreamBasicDescription? {
         if let streamID = queryActiveStream(deviceID: deviceID, scope: kAudioObjectPropertyScopeInput),
-           let asbd = meetingReadProperty(
+           let asbd = micReadProperty(
                streamID,
                selector: kAudioStreamPropertyVirtualFormat,
                scope: kAudioObjectPropertyScopeGlobal,
@@ -2039,7 +2039,7 @@ final class MeetingCaptureBridge: @unchecked Sendable {
         {
             return asbd
         }
-        return meetingReadProperty(
+        return micReadProperty(
             deviceID,
             selector: kAudioDevicePropertyStreamFormat,
             scope: kAudioObjectPropertyScopeInput,
@@ -2055,7 +2055,7 @@ final class MeetingCaptureBridge: @unchecked Sendable {
     ) -> UInt64 {
         guard deviceID != kAudioObjectUnknown else { return 0 }
 
-        let sr = meetingReadProperty(
+        let sr = micReadProperty(
             deviceID,
             selector: kAudioDevicePropertyNominalSampleRate,
             scope: kAudioObjectPropertyScopeGlobal,
@@ -2063,14 +2063,14 @@ final class MeetingCaptureBridge: @unchecked Sendable {
         ) ?? 0.0
         guard sr > 0.0 else { return 0 }
 
-        let devLatency = meetingReadProperty(
+        let devLatency = micReadProperty(
             deviceID,
             selector: kAudioDevicePropertyLatency,
             scope: scope,
             defaultValue: UInt32(0)
         ) ?? 0
 
-        let safetyOffset = meetingReadProperty(
+        let safetyOffset = micReadProperty(
             deviceID,
             selector: kAudioDevicePropertySafetyOffset,
             scope: scope,
@@ -2079,7 +2079,7 @@ final class MeetingCaptureBridge: @unchecked Sendable {
 
         var streamLatency: UInt32 = 0
         if let activeStream = queryActiveStream(deviceID: deviceID, scope: scope) {
-            streamLatency = meetingReadProperty(
+            streamLatency = micReadProperty(
                 activeStream,
                 selector: kAudioStreamPropertyLatency,
                 scope: kAudioObjectPropertyScopeGlobal,
@@ -2136,7 +2136,7 @@ final class MeetingCaptureBridge: @unchecked Sendable {
             silentZeroStartNs = 0
             if tapSilentZeroSuspected {
                 tapSilentZeroSuspected = false
-                es_audio_report_tcc(handle, currentMicStatus, 0, nil)
+                stenel_audio_report_tcc(handle, currentMicStatus, 0, nil)
             }
             return
         }
@@ -2167,9 +2167,9 @@ final class MeetingCaptureBridge: @unchecked Sendable {
                 && !tapSilentZeroSuspected
             {
                 tapSilentZeroSuspected = true
-                let reason = "系统外放参考流持续全零，请检查系统设置「录屏与系统录音 → 仅系统录音」中 Emacs Speech Helper 的授权"
+                let reason = "系统外放参考流持续全零，请检查系统设置「录屏与系统录音 → 仅系统录音」中 Stenel Helper 的授权"
                 reason.withCString { reasonPtr in
-                    es_audio_report_tcc(handle, currentMicStatus, 1, reasonPtr)
+                    stenel_audio_report_tcc(handle, currentMicStatus, 1, reasonPtr)
                 }
                 reportError(
                     code: "tcc_tap_silent_zero",
@@ -2183,7 +2183,7 @@ final class MeetingCaptureBridge: @unchecked Sendable {
     }
 
     private func hasOtherProcessRunningOutput() -> Bool {
-        let processes: [AudioObjectID] = meetingReadPropertyArray(
+        let processes: [AudioObjectID] = micReadPropertyArray(
             AudioObjectID(kAudioObjectSystemObject),
             selector: kAudioHardwarePropertyProcessObjectList
         )
@@ -2191,19 +2191,19 @@ final class MeetingCaptureBridge: @unchecked Sendable {
 
         let selfPID = getpid()
         for procID in processes {
-            if let pid = meetingReadProperty(
+            if let pid = micReadProperty(
                 procID,
                 selector: kAudioProcessPropertyPID,
                 defaultValue: pid_t(-1)
             ), pid == selfPID {
                 continue
             }
-            if let bundleID = meetingReadCFStringProperty(procID, selector: kAudioProcessPropertyBundleID),
+            if let bundleID = micReadCFStringProperty(procID, selector: kAudioProcessPropertyBundleID),
                bundleID == Self.selfBundleID
             {
                 continue
             }
-            let runningOutput = meetingReadProperty(
+            let runningOutput = micReadProperty(
                 procID,
                 selector: kAudioProcessPropertyIsRunningOutput,
                 defaultValue: UInt32(0)
@@ -2218,7 +2218,7 @@ final class MeetingCaptureBridge: @unchecked Sendable {
     /// Returns true if the output device cannot produce room acoustic echo into the mic
     /// (wired/wireless headphones, earpieces, or virtual loopback devices).
     private func isOutputDeviceNonAcoustic(_ outDev: AudioObjectID) -> Bool {
-        if let transport = meetingReadProperty(
+        if let transport = micReadProperty(
             outDev,
             selector: kAudioDevicePropertyTransportType,
             defaultValue: UInt32(kAudioDeviceTransportTypeUnknown)
@@ -2226,7 +2226,7 @@ final class MeetingCaptureBridge: @unchecked Sendable {
             return true
         }
 
-        if let dataSource = meetingReadProperty(
+        if let dataSource = micReadProperty(
             outDev,
             selector: kAudioDevicePropertyDataSource,
             scope: kAudioObjectPropertyScopeOutput,
@@ -2235,14 +2235,14 @@ final class MeetingCaptureBridge: @unchecked Sendable {
             return true
         }
 
-        let outStreams: [AudioObjectID] = meetingReadPropertyArray(
+        let outStreams: [AudioObjectID] = micReadPropertyArray(
             outDev,
             selector: kAudioDevicePropertyStreams,
             scope: kAudioObjectPropertyScopeOutput
         )
         var anyKnownTerminalType = false
         for streamID in outStreams {
-            let active = meetingReadProperty(
+            let active = micReadProperty(
                 streamID,
                 selector: kAudioStreamPropertyIsActive,
                 scope: kAudioObjectPropertyScopeGlobal,
@@ -2251,7 +2251,7 @@ final class MeetingCaptureBridge: @unchecked Sendable {
             if active == 0 {
                 continue
             }
-            if let termType = meetingReadProperty(
+            if let termType = micReadProperty(
                 streamID,
                 selector: kAudioStreamPropertyTerminalType,
                 scope: kAudioObjectPropertyScopeGlobal,
@@ -2267,7 +2267,7 @@ final class MeetingCaptureBridge: @unchecked Sendable {
         }
 
         if !anyKnownTerminalType,
-           let name = meetingReadCFStringProperty(outDev, selector: kAudioObjectPropertyName)?.lowercased()
+           let name = micReadCFStringProperty(outDev, selector: kAudioObjectPropertyName)?.lowercased()
         {
             if name.contains("headphone")
                 || name.contains("headset")
@@ -2291,7 +2291,7 @@ final class MeetingCaptureBridge: @unchecked Sendable {
             return false
         }
 
-        if let mainMute = meetingReadProperty(
+        if let mainMute = micReadProperty(
             outDev,
             selector: kAudioDevicePropertyMute,
             scope: kAudioObjectPropertyScopeOutput,
@@ -2300,14 +2300,14 @@ final class MeetingCaptureBridge: @unchecked Sendable {
         ) {
             if mainMute != 0 { return false }
         } else {
-            let mute1 = meetingReadProperty(
+            let mute1 = micReadProperty(
                 outDev,
                 selector: kAudioDevicePropertyMute,
                 scope: kAudioObjectPropertyScopeOutput,
                 element: 1,
                 defaultValue: UInt32(0)
             )
-            let mute2 = meetingReadProperty(
+            let mute2 = micReadProperty(
                 outDev,
                 selector: kAudioDevicePropertyMute,
                 scope: kAudioObjectPropertyScopeOutput,
@@ -2321,7 +2321,7 @@ final class MeetingCaptureBridge: @unchecked Sendable {
             }
         }
 
-        if let virtualMain = meetingReadProperty(
+        if let virtualMain = micReadProperty(
             outDev,
             selector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
             scope: kAudioObjectPropertyScopeOutput,
@@ -2330,7 +2330,7 @@ final class MeetingCaptureBridge: @unchecked Sendable {
         ) {
             return virtualMain > kMinAudibleOutputVolume
         }
-        if let mainVol = meetingReadProperty(
+        if let mainVol = micReadProperty(
             outDev,
             selector: kAudioDevicePropertyVolumeScalar,
             scope: kAudioObjectPropertyScopeOutput,
@@ -2339,14 +2339,14 @@ final class MeetingCaptureBridge: @unchecked Sendable {
         ) {
             return mainVol > kMinAudibleOutputVolume
         }
-        let vol1 = meetingReadProperty(
+        let vol1 = micReadProperty(
             outDev,
             selector: kAudioDevicePropertyVolumeScalar,
             scope: kAudioObjectPropertyScopeOutput,
             element: 1,
             defaultValue: Float32(0)
         )
-        let vol2 = meetingReadProperty(
+        let vol2 = micReadProperty(
             outDev,
             selector: kAudioDevicePropertyVolumeScalar,
             scope: kAudioObjectPropertyScopeOutput,
@@ -2371,30 +2371,30 @@ final class MeetingCaptureBridge: @unchecked Sendable {
         let fatalFlag: Int32 = fatal ? 1 : 0
         code.withCString { codePtr in
             message.withCString { msgPtr in
-                es_audio_report_error(handle, codePtr, fatalFlag, msgPtr)
+                stenel_audio_report_error(handle, codePtr, fatalFlag, msgPtr)
             }
         }
     }
 }
 
-// MARK: - SpeechAudioCoordinator (Mode Mutual Exclusion & Lazy Bridge Lifecycle)
+// MARK: - StenelAudioCoordinator (Mode Mutual Exclusion & Lazy Bridge Lifecycle)
 
-/// Single coordinator passed as `swift_ctx` to Rust `es_core_start_ipc`.
+/// Single coordinator passed as `swift_ctx` to Rust `stenel_core_start_ipc`.
 /// Enforces:
-///   - Lazy instantiation of `MeetingCaptureBridge` so pure `voice` mode NEVER touches
+///   - Lazy instantiation of `MicCaptureBridge` so pure audio-tap mode NEVER touches
 ///     any microphone or `AVCaptureDevice` API;
-///   - Synchronous mode teardown on hot switch (`meeting <-> voice`) within the 60 s window;
+///   - Synchronous mode teardown on hot switch (`mic <-> audio-tap`) within the 60 s window;
 ///   - Non-blocking dispatch from Rust Tokio threads via `nonisolated` free-function trampolines;
 ///   - `@MainActor` dispatch for `request_process_exit`.
-final class SpeechAudioCoordinator: @unchecked Sendable {
+final class StenelAudioCoordinator: @unchecked Sendable {
     private enum ActiveMode {
         case none
-        case meeting
-        case voice
+        case mic
+        case audioTap
     }
 
     private let coordinatorQueue = DispatchQueue(
-        label: "com.dragonshock.emacs-speech.helper.coordinator",
+        label: "com.dragonshock.stenel.helper.coordinator",
         qos: .userInitiated
     )
 
@@ -2403,9 +2403,9 @@ final class SpeechAudioCoordinator: @unchecked Sendable {
     private var isShuttingDown = false
     private var activeMode: ActiveMode = .none
 
-    // Lazily created on demand so cold-start `voice` never touches microphone HAL / AVFoundation.
-    private var meetingBridge: MeetingCaptureBridge?
-    private var voiceBridge: VoiceTapBridge?
+    // Lazily created on demand so cold-start audio-tap never touches microphone HAL / AVFoundation.
+    private var micBridge: MicCaptureBridge?
+    private var audioTapBridge: AudioTapBridge?
 
     private var onRequestProcessExit: (@MainActor @Sendable (UInt32) -> Void)?
 
@@ -2415,52 +2415,52 @@ final class SpeechAudioCoordinator: @unchecked Sendable {
         self.workspaceNotificationCenter = NSWorkspace.shared.notificationCenter
     }
 
-    /// Must be wired BEFORE `es_core_start_ipc` (ADV-07).
+    /// Must be wired BEFORE `stenel_core_start_ipc` (ADV-07).
     func setRequestExitHandler(_ handler: @escaping @MainActor @Sendable (UInt32) -> Void) {
         coordinatorQueue.sync {
             onRequestProcessExit = handler
         }
     }
 
-    func requestStartMeetingCapture() {
+    func requestStartMicCapture() {
         coordinatorQueue.async { [weak self] in
             guard let self, !self.isShuttingDown, let handle = self.coreHandle else { return }
-            if self.activeMode == .voice {
-                self.voiceBridge?.stopForModeSwitchSynchronously()
+            if self.activeMode == .audioTap {
+                self.audioTapBridge?.stopForModeSwitchSynchronously()
             }
-            self.activeMode = .meeting
-            let bridge: MeetingCaptureBridge
-            if let existing = self.meetingBridge {
+            self.activeMode = .mic
+            let bridge: MicCaptureBridge
+            if let existing = self.micBridge {
                 bridge = existing
             } else {
-                let created = MeetingCaptureBridge(
+                let created = MicCaptureBridge(
                     coreHandle: handle,
                     workspaceNotificationCenter: self.workspaceNotificationCenter
                 )
-                self.meetingBridge = created
+                self.micBridge = created
                 bridge = created
             }
             bridge.requestStartCapture()
         }
     }
 
-    func requestStartVoiceCapture(targetMode: UInt32, targetFilterJSON: String?) {
+    func requestStartAudioCapture(targetMode: UInt32, targetFilterJSON: String?) {
         coordinatorQueue.async { [weak self] in
             guard let self, !self.isShuttingDown, let handle = self.coreHandle else { return }
-            // ADV-06: synchronously tear down all microphone HAL listeners before entering voice mode.
-            if self.activeMode == .meeting || self.meetingBridge != nil {
-                self.meetingBridge?.stopForModeSwitchSynchronously()
+            // ADV-06: synchronously tear down all microphone HAL listeners before entering audio-tap mode.
+            if self.activeMode == .mic || self.micBridge != nil {
+                self.micBridge?.stopForModeSwitchSynchronously()
             }
-            self.activeMode = .voice
-            let bridge = self.ensureVoiceBridgeOnQueue(handle: handle)
+            self.activeMode = .audioTap
+            let bridge = self.ensureAudioTapBridgeOnQueue(handle: handle)
             bridge.requestStartCapture(targetMode: targetMode, targetFilterJSON: targetFilterJSON)
         }
     }
 
-    func requestUpdateVoiceTargets(targetMode: UInt32, targetFilterJSON: String?) {
+    func requestUpdateAudioTargets(targetMode: UInt32, targetFilterJSON: String?) {
         coordinatorQueue.async { [weak self] in
             guard let self, !self.isShuttingDown, let handle = self.coreHandle else { return }
-            let bridge = self.ensureVoiceBridgeOnQueue(handle: handle)
+            let bridge = self.ensureAudioTapBridgeOnQueue(handle: handle)
             bridge.requestUpdateTargets(targetMode: targetMode, targetFilterJSON: targetFilterJSON)
         }
     }
@@ -2469,13 +2469,13 @@ final class SpeechAudioCoordinator: @unchecked Sendable {
         coordinatorQueue.async { [weak self] in
             guard let self else { return }
             switch self.activeMode {
-            case .meeting:
-                self.meetingBridge?.requestStopCapture()
-            case .voice:
-                self.voiceBridge?.requestStopCapture()
+            case .mic:
+                self.micBridge?.requestStopCapture()
+            case .audioTap:
+                self.audioTapBridge?.requestStopCapture()
             case .none:
-                self.meetingBridge?.requestStopCapture()
-                self.voiceBridge?.requestStopCapture()
+                self.micBridge?.requestStopCapture()
+                self.audioTapBridge?.requestStopCapture()
             }
             self.activeMode = .none
         }
@@ -2484,7 +2484,7 @@ final class SpeechAudioCoordinator: @unchecked Sendable {
     func requestListAudioProcesses() {
         coordinatorQueue.async { [weak self] in
             guard let self, !self.isShuttingDown, let handle = self.coreHandle else { return }
-            let bridge = self.ensureVoiceBridgeOnQueue(handle: handle)
+            let bridge = self.ensureAudioTapBridgeOnQueue(handle: handle)
             bridge.requestListAudioProcesses()
         }
     }
@@ -2506,8 +2506,8 @@ final class SpeechAudioCoordinator: @unchecked Sendable {
             isShuttingDown = true
             coreHandle = nil
             activeMode = .none
-            meetingBridge?.beginShutdown()
-            voiceBridge?.beginShutdown()
+            micBridge?.beginShutdown()
+            audioTapBridge?.beginShutdown()
         }
     }
 
@@ -2517,18 +2517,18 @@ final class SpeechAudioCoordinator: @unchecked Sendable {
         coordinatorQueue.sync {
             isShuttingDown = true
             activeMode = .none
-            meetingBridge?.stopCaptureSynchronously()
-            voiceBridge?.stopCaptureSynchronously()
+            micBridge?.stopCaptureSynchronously()
+            audioTapBridge?.stopCaptureSynchronously()
             coreHandle = nil
         }
     }
 
-    private func ensureVoiceBridgeOnQueue(handle: OpaquePointer) -> VoiceTapBridge {
-        if let existing = voiceBridge {
+    private func ensureAudioTapBridgeOnQueue(handle: OpaquePointer) -> AudioTapBridge {
+        if let existing = audioTapBridge {
             return existing
         }
-        let created = VoiceTapBridge(coreHandle: handle)
-        voiceBridge = created
+        let created = AudioTapBridge(coreHandle: handle)
+        audioTapBridge = created
         return created
     }
 }
@@ -2540,51 +2540,51 @@ final class SpeechAudioCoordinator: @unchecked Sendable {
 /// attaching an implicit `@MainActor` executor check (`dispatch_assert_queue(main)`) that
 /// would trap when invoked from Rust Tokio worker threads.
 
-nonisolated func esStartMeetingCaptureTrampoline(_ swiftCtx: UnsafeMutableRawPointer?) {
+nonisolated func stenelStartMicCaptureTrampoline(_ swiftCtx: UnsafeMutableRawPointer?) {
     guard let swiftCtx else { return }
-    let coordinator = Unmanaged<SpeechAudioCoordinator>.fromOpaque(swiftCtx).takeUnretainedValue()
-    coordinator.requestStartMeetingCapture()
+    let coordinator = Unmanaged<StenelAudioCoordinator>.fromOpaque(swiftCtx).takeUnretainedValue()
+    coordinator.requestStartMicCapture()
 }
 
-nonisolated func esStartVoiceCaptureTrampoline(
+nonisolated func stenelStartAudioCaptureTrampoline(
     _ swiftCtx: UnsafeMutableRawPointer?,
     _ targetMode: UInt32,
     _ targetFilterUtf8: UnsafePointer<CChar>?
 ) {
     guard let swiftCtx else { return }
     let filterCopy = targetFilterUtf8.map { String(cString: $0) }
-    let coordinator = Unmanaged<SpeechAudioCoordinator>.fromOpaque(swiftCtx).takeUnretainedValue()
-    coordinator.requestStartVoiceCapture(targetMode: targetMode, targetFilterJSON: filterCopy)
+    let coordinator = Unmanaged<StenelAudioCoordinator>.fromOpaque(swiftCtx).takeUnretainedValue()
+    coordinator.requestStartAudioCapture(targetMode: targetMode, targetFilterJSON: filterCopy)
 }
 
-nonisolated func esUpdateVoiceTargetsTrampoline(
+nonisolated func stenelUpdateAudioTargetsTrampoline(
     _ swiftCtx: UnsafeMutableRawPointer?,
     _ targetMode: UInt32,
     _ targetFilterUtf8: UnsafePointer<CChar>?
 ) {
     guard let swiftCtx else { return }
     let filterCopy = targetFilterUtf8.map { String(cString: $0) }
-    let coordinator = Unmanaged<SpeechAudioCoordinator>.fromOpaque(swiftCtx).takeUnretainedValue()
-    coordinator.requestUpdateVoiceTargets(targetMode: targetMode, targetFilterJSON: filterCopy)
+    let coordinator = Unmanaged<StenelAudioCoordinator>.fromOpaque(swiftCtx).takeUnretainedValue()
+    coordinator.requestUpdateAudioTargets(targetMode: targetMode, targetFilterJSON: filterCopy)
 }
 
-nonisolated func esStopCaptureTrampoline(_ swiftCtx: UnsafeMutableRawPointer?) {
+nonisolated func stenelStopCaptureTrampoline(_ swiftCtx: UnsafeMutableRawPointer?) {
     guard let swiftCtx else { return }
-    let coordinator = Unmanaged<SpeechAudioCoordinator>.fromOpaque(swiftCtx).takeUnretainedValue()
+    let coordinator = Unmanaged<StenelAudioCoordinator>.fromOpaque(swiftCtx).takeUnretainedValue()
     coordinator.requestStopCapture()
 }
 
-nonisolated func esListAudioProcessesTrampoline(_ swiftCtx: UnsafeMutableRawPointer?) {
+nonisolated func stenelListAudioProcessesTrampoline(_ swiftCtx: UnsafeMutableRawPointer?) {
     guard let swiftCtx else { return }
-    let coordinator = Unmanaged<SpeechAudioCoordinator>.fromOpaque(swiftCtx).takeUnretainedValue()
+    let coordinator = Unmanaged<StenelAudioCoordinator>.fromOpaque(swiftCtx).takeUnretainedValue()
     coordinator.requestListAudioProcesses()
 }
 
-nonisolated func esRequestProcessExitTrampoline(
+nonisolated func stenelRequestProcessExitTrampoline(
     _ swiftCtx: UnsafeMutableRawPointer?,
     _ reasonCode: UInt32
 ) {
     guard let swiftCtx else { return }
-    let coordinator = Unmanaged<SpeechAudioCoordinator>.fromOpaque(swiftCtx).takeUnretainedValue()
+    let coordinator = Unmanaged<StenelAudioCoordinator>.fromOpaque(swiftCtx).takeUnretainedValue()
     coordinator.requestProcessExit(reasonCode: reasonCode)
 }

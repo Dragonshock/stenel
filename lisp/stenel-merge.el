@@ -1,8 +1,8 @@
-;;; emacs-speech-merge.el --- Trilingual 3-way merge & inline suggestions -*- lexical-binding: t; -*-
+;;; stenel-merge.el --- Trilingual 3-way merge & inline suggestions -*- lexical-binding: t; -*-
 
 ;;; Commentary:
 ;; Leaf module (zero project-internal `require's) implementing:
-;; - Leaf dynamic guard `emacs-speech--internal-edit-p'.
+;; - Leaf dynamic guard `stenel--internal-edit-p'.
 ;; - Pure trilingual tokenization, canonical left-shift Myers diff,
 ;;   adjacent gap merging, transitive-closure clustering with full
 ;;   `theirs' reconstruction, and case-split projection.
@@ -22,77 +22,77 @@
 
 ;;; Leaf Dynamic Guard
 
-(defvar emacs-speech--internal-edit-p nil
-  "Non-nil while `emacs-speech' performs programmatic buffer edits.")
+(defvar stenel--internal-edit-p nil
+  "Non-nil while `stenel' performs programmatic buffer edits.")
 
 ;;; Faces
 
-(defface emacs-speech-delete-face
+(defface stenel-delete-face
   '((((class color) (min-colors 88) (background light))
      :strike-through t :background "#ffecec" :foreground "#8a1f11")
     (((class color) (min-colors 88) (background dark))
      :strike-through t :background "#4a2222" :foreground "#ffaaaa")
     (t :strike-through t))
   "Face for text proposed to be deleted or replaced by clean suggestions."
-  :group 'emacs-speech)
+  :group 'stenel)
 
-(defface emacs-speech-insert-face
+(defface stenel-insert-face
   '((((class color) (min-colors 88) (background light))
      :background "#e6ffed" :foreground "#116329")
     (((class color) (min-colors 88) (background dark))
      :background "#1f4229" :foreground "#8ce99a")
     (t :underline t))
   "Face for newly proposed text in inline suggestion overlays."
-  :group 'emacs-speech)
+  :group 'stenel)
 
-(defface emacs-speech-conflict-face
+(defface stenel-conflict-face
   '((((class color) (min-colors 88) (background light))
      :strike-through t :background "#fff3cd" :foreground "#7a4f01")
     (((class color) (min-colors 88) (background dark))
      :strike-through t :background "#4d3800" :foreground "#ffd43b")
     (t :underline t :weight bold))
   "Face for conflicting suggestions overlapping manual user edits."
-  :group 'emacs-speech)
+  :group 'stenel)
 
-(defface emacs-speech-conflict-after-face
+(defface stenel-conflict-after-face
   '((((class color) (min-colors 88) (background light))
      :background "#fff3cd" :foreground "#7a4f01" :weight semi-bold)
     (((class color) (min-colors 88) (background dark))
      :background "#4d3800" :foreground "#ffd43b" :weight semi-bold)
     (t :weight bold))
   "Face for after-string preview text on conflicting suggestions."
-  :group 'emacs-speech)
+  :group 'stenel)
 
 ;;; Data Structures & Buffer-Local Registry
 
-(cl-defstruct (emacs-speech-merge--hunk
-               (:constructor emacs-speech-merge--make-hunk))
+(cl-defstruct (stenel-merge--hunk
+               (:constructor stenel-merge--make-hunk))
   beg      ; 0-based char start offset in `ours'
   end      ; 0-based char end offset in `ours' (beg <= end)
   new-text ; replacement string reconstructed from `theirs'
   kind)    ; 'clean-suggestion | 'conflict-suggestion
 
-(cl-defstruct (emacs-speech-merge--record
-               (:constructor emacs-speech-merge--make-record))
+(cl-defstruct (stenel-merge--record
+               (:constructor stenel-merge--make-record))
   seg-id              ; string: "seg-000042"
   revision            ; integer: active suggestion revision
   seg-ov              ; overlay: parent segment overlay
   suggestion-overlays ; list of suggestion overlays
   on-empty-fn)        ; function (seg-id) or nil
 
-(defvar-local emacs-speech-merge--records nil
+(defvar-local stenel-merge--records nil
   "Single-source buffer-local list of active conflict segment records.")
 
 ;;; 1. Trilingual Mixed Tokenization (Pure Elisp O(N))
 
-(defsubst emacs-speech-merge--ascii-ident-char-p (ch)
+(defsubst stenel-merge--ascii-ident-char-p (ch)
   "Return non-nil if CH is in [A-Za-z0-9_]."
   (or (<= ?A ch ?Z)
       (<= ?a ch ?z)
       (<= ?0 ch ?9)
       (= ch ?_)))
 
-(defun emacs-speech-merge--tokenize (str)
+(defun stenel-merge--tokenize (str)
   "Tokenize STR into a vector of [TEXT CHAR-START CHAR-END].
 Matches ASCII identifiers `[A-Za-z0-9_]+(?:[-.][A-Za-z0-9_]+)*' as
 single tokens; each CJK/Cantonese character, punctuation, and
@@ -102,17 +102,17 @@ whitespace character becomes a single-character token."
          (acc nil))
     (while (< i len)
       (let ((ch (aref str i)))
-        (if (emacs-speech-merge--ascii-ident-char-p ch)
+        (if (stenel-merge--ascii-ident-char-p ch)
             (let ((j (1+ i))
                   (scanning t))
               (while (and scanning (< j len))
                 (let ((c (aref str j)))
                   (cond
-                   ((emacs-speech-merge--ascii-ident-char-p c)
+                   ((stenel-merge--ascii-ident-char-p c)
                     (setq j (1+ j)))
                    ((and (or (= c ?-) (= c ?.))
                          (< (1+ j) len)
-                         (emacs-speech-merge--ascii-ident-char-p
+                         (stenel-merge--ascii-ident-char-p
                           (aref str (1+ j))))
                     (setq j (+ j 2)))
                    (t
@@ -123,19 +123,19 @@ whitespace character becomes a single-character token."
           (setq i (1+ i)))))
     (vconcat (nreverse acc))))
 
-(defsubst emacs-speech-merge--tok-text (toks idx)
+(defsubst stenel-merge--tok-text (toks idx)
   "Return text of token IDX in vector TOKS."
   (aref (aref toks idx) 0))
 
-(defsubst emacs-speech-merge--tok-start (toks idx)
+(defsubst stenel-merge--tok-start (toks idx)
   "Return char-start of token IDX in vector TOKS."
   (aref (aref toks idx) 1))
 
-(defsubst emacs-speech-merge--tok-end (toks idx)
+(defsubst stenel-merge--tok-end (toks idx)
   "Return char-end of token IDX in vector TOKS."
   (aref (aref toks idx) 2))
 
-(defun emacs-speech-merge--whitespace-tok-p (text)
+(defun stenel-merge--whitespace-tok-p (text)
   "Return non-nil if token TEXT consists solely of whitespace."
   (let ((len (length text))
         (i 0)
@@ -149,7 +149,7 @@ whitespace character becomes a single-character token."
 
 ;;; 2. Myers O(ND) Diff + Canonical Left-Shift Normalization
 
-(defun emacs-speech-merge--myers-raw (a b)
+(defun stenel-merge--myers-raw (a b)
   "Compute shortest edit script between token vectors A and B.
 Returns a list of elemental ops:
   (equal ai bi), (delete ai), or (insert bi)."
@@ -160,13 +160,13 @@ Returns a list of elemental ops:
     ;; Strip common prefix and suffix for O(1) fast path on unchanged ends.
     (while (and (< prefix na)
                 (< prefix nb)
-                (equal (emacs-speech-merge--tok-text a prefix)
-                       (emacs-speech-merge--tok-text b prefix)))
+                (equal (stenel-merge--tok-text a prefix)
+                       (stenel-merge--tok-text b prefix)))
       (setq prefix (1+ prefix)))
     (while (and (< (+ prefix suffix) na)
                 (< (+ prefix suffix) nb)
-                (equal (emacs-speech-merge--tok-text a (- na 1 suffix))
-                       (emacs-speech-merge--tok-text b (- nb 1 suffix))))
+                (equal (stenel-merge--tok-text a (- na 1 suffix))
+                       (stenel-merge--tok-text b (- nb 1 suffix))))
       (setq suffix (1+ suffix)))
     (let* ((n (- na prefix suffix))
            (m (- nb prefix suffix))
@@ -207,8 +207,8 @@ Returns a list of elemental ops:
                               (y (- x k)))
                          (while (and (< x n)
                                      (< y m)
-                                     (equal (emacs-speech-merge--tok-text a (+ prefix x))
-                                            (emacs-speech-merge--tok-text b (+ prefix y))))
+                                     (equal (stenel-merge--tok-text a (+ prefix x))
+                                            (stenel-merge--tok-text b (+ prefix y))))
                            (setq x (1+ x)
                                  y (1+ y)))
                          (aset v (+ offset k) x)
@@ -255,7 +255,7 @@ Returns a list of elemental ops:
             (push (list 'equal (+ na (- suffix) s) (+ nb (- suffix) s)) tail))
           (nconc res (nreverse tail)))))))
 
-(defun emacs-speech-merge--order-del-before-ins (ops-vec)
+(defun stenel-merge--order-del-before-ins (ops-vec)
   "Within each non-equal span of OPS-VEC, place `delete' before `insert'."
   (let ((len (length ops-vec))
         (i 0))
@@ -279,7 +279,7 @@ Returns a list of elemental ops:
               (aset ops-vec idx ins)
               (setq idx (1+ idx)))))))))
 
-(defun emacs-speech-merge--canonical-left-shift (a b raw-ops)
+(defun stenel-merge--canonical-left-shift (a b raw-ops)
   "Normalize RAW-OPS by shifting edits left to the start of repeated token runs.
 Handles both single-token stutters (e.g. `我我我觉得') and multi-token
 phrase repeats (e.g. `这个这个'), preserving edit-script validity."
@@ -288,7 +288,7 @@ phrase repeats (e.g. `这个这个'), preserving edit-script validity."
          (changed t))
     (while changed
       (setq changed nil)
-      (emacs-speech-merge--order-del-before-ins ops)
+      (stenel-merge--order-del-before-ins ops)
       (let ((i 0))
         (while (< i len)
           (let ((kind (car (aref ops i))))
@@ -306,8 +306,8 @@ phrase repeats (e.g. `这个这个'), preserving edit-script validity."
                            (first-ai (nth 1 (aref ops i))))
                       (cond
                        ;; Whole-block shift: A[eq-ai] == A[last-ai].
-                       ((equal (emacs-speech-merge--tok-text a eq-ai)
-                               (emacs-speech-merge--tok-text a last-ai))
+                       ((equal (stenel-merge--tok-text a eq-ai)
+                               (stenel-merge--tok-text a last-ai))
                         (let ((k (1- i)))
                           (while (< k (1- j))
                             (aset ops k (list 'delete (+ eq-ai (- k (1- i)))))
@@ -319,8 +319,8 @@ phrase repeats (e.g. `这个这个'), preserving edit-script validity."
                        ;; and its leading deleted token repeats A[eq-ai].
                        ((and (< j len)
                              (eq (car (aref ops j)) 'insert)
-                             (equal (emacs-speech-merge--tok-text a eq-ai)
-                                    (emacs-speech-merge--tok-text a first-ai)))
+                             (equal (stenel-merge--tok-text a eq-ai)
+                                    (stenel-merge--tok-text a first-ai)))
                         (aset ops (1- i) (list 'delete eq-ai))
                         (aset ops i (list 'equal first-ai eq-bi))
                         (setq changed t)
@@ -338,8 +338,8 @@ phrase repeats (e.g. `这个这个'), preserving edit-script validity."
                            (eq-ai (nth 1 eq-op))
                            (eq-bi (nth 2 eq-op))
                            (last-bi (nth 1 (aref ops (1- j)))))
-                      (if (equal (emacs-speech-merge--tok-text a eq-ai)
-                                 (emacs-speech-merge--tok-text b last-bi))
+                      (if (equal (stenel-merge--tok-text a eq-ai)
+                                 (stenel-merge--tok-text b last-bi))
                           (progn
                             (let ((k (1- i)))
                               (while (< k (1- j))
@@ -354,7 +354,7 @@ phrase repeats (e.g. `这个这个'), preserving edit-script validity."
               (setq i (1+ i))))))))
     ops))
 
-(defun emacs-speech-merge--ops-to-hunks (ops-vec)
+(defun stenel-merge--ops-to-hunks (ops-vec)
   "Convert normalized elemental OPS-VEC to (HUNKS . EQ-COUNT).
 Each hunk is a vector [B0 B1 O0 O1] of half-open token ranges."
   (let ((len (length ops-vec))
@@ -380,16 +380,16 @@ Each hunk is a vector [B0 B1 O0 O1] of half-open token ranges."
             (push (vector b0 b-pos o0 o-pos) hunks)))))
     (cons (nreverse hunks) eq-count)))
 
-(defun emacs-speech-merge--diff-tokens (a b)
+(defun stenel-merge--diff-tokens (a b)
   "Compute canonical left-shifted diff between token vectors A and B.
 Returns (HUNKS . EQ-COUNT)."
-  (let* ((raw (emacs-speech-merge--myers-raw a b))
-         (norm (emacs-speech-merge--canonical-left-shift a b raw)))
-    (emacs-speech-merge--ops-to-hunks norm)))
+  (let* ((raw (stenel-merge--myers-raw a b))
+         (norm (stenel-merge--canonical-left-shift a b raw)))
+    (stenel-merge--ops-to-hunks norm)))
 
 ;;; 3. Adjacent Gap Merging, Transitive Closure Clustering & Reconstruction
 
-(defun emacs-speech-merge--gap-mergeable-p (base-toks a0 a1 c0 c1)
+(defun stenel-merge--gap-mergeable-p (base-toks a0 a1 c0 c1)
   "Return non-nil if unchanged base gap [A1, C0) between ops should be merged.
 True when gap <= 1 token, all whitespace, or a repeated-token run
 matching an adjacent changed boundary token."
@@ -399,11 +399,11 @@ matching an adjacent changed boundary token."
      (t
       (let ((all-ws t)
             (all-same t)
-            (first-txt (emacs-speech-merge--tok-text base-toks a1))
+            (first-txt (stenel-merge--tok-text base-toks a1))
             (k a1))
         (while (< k c0)
-          (let ((txt (emacs-speech-merge--tok-text base-toks k)))
-            (unless (emacs-speech-merge--whitespace-tok-p txt)
+          (let ((txt (stenel-merge--tok-text base-toks k)))
+            (unless (stenel-merge--whitespace-tok-p txt)
               (setq all-ws nil))
             (unless (equal txt first-txt)
               (setq all-same nil)))
@@ -412,19 +412,19 @@ matching an adjacent changed boundary token."
             (and all-same
                  (or (and (> a1 a0)
                           (equal first-txt
-                                 (emacs-speech-merge--tok-text base-toks (1- a1))))
+                                 (stenel-merge--tok-text base-toks (1- a1))))
                      (and (< c0 c1)
                           (equal first-txt
-                                 (emacs-speech-merge--tok-text base-toks c0)))))))))))
+                                 (stenel-merge--tok-text base-toks c0)))))))))))
 
-(defun emacs-speech-merge--merge-adjacent-theirs (base-toks ops-theirs)
+(defun stenel-merge--merge-adjacent-theirs (base-toks ops-theirs)
   "Merge adjacent OPS-THEIRS entries separated by mergeable unchanged gaps."
   (if (null ops-theirs)
       nil
     (let ((merged (list (copy-sequence (car ops-theirs)))))
       (dolist (op (cdr ops-theirs))
         (let ((prev (car merged)))
-          (if (emacs-speech-merge--gap-mergeable-p
+          (if (stenel-merge--gap-mergeable-p
                base-toks (aref prev 0) (aref prev 1) (aref op 0) (aref op 1))
               (progn
                 (aset prev 1 (aref op 1))
@@ -432,7 +432,7 @@ matching an adjacent changed boundary token."
             (push (copy-sequence op) merged))))
       (nreverse merged))))
 
-(defun emacs-speech-merge--ops-interact-p (item-x item-y base-toks ours-toks theirs-toks)
+(defun stenel-merge--ops-interact-p (item-x item-y base-toks ours-toks theirs-toks)
   "Return non-nil if tagged edit ops ITEM-X and ITEM-Y overlap or contact.
 Each item is (SOURCE . [B0 B1 O0 O1]) where SOURCE is `ours' or `theirs'.
 Preserves non-repeated pure insertions at outer boundaries of non-empty edits."
@@ -454,11 +454,11 @@ Preserves non-repeated pure insertions at outer boundaries of non-empty edits."
      ((and (not x-pt) (not y-pt))
       (or (and (< xb0 yb1) (< yb0 xb1))
           (and (= xb1 yb0)
-               (equal (emacs-speech-merge--tok-text base-toks (1- xb1))
-                      (emacs-speech-merge--tok-text base-toks yb0)))
+               (equal (stenel-merge--tok-text base-toks (1- xb1))
+                      (stenel-merge--tok-text base-toks yb0)))
           (and (= yb1 xb0)
-               (equal (emacs-speech-merge--tok-text base-toks (1- yb1))
-                      (emacs-speech-merge--tok-text base-toks xb0)))))
+               (equal (stenel-merge--tok-text base-toks (1- yb1))
+                      (stenel-merge--tok-text base-toks xb0)))))
      ;; One point insertion and one non-empty edit.
      (t
       (let* ((k   (if x-pt xb0 yb0))
@@ -470,14 +470,14 @@ Preserves non-repeated pure insertions at outer boundaries of non-empty edits."
         (or (and (< nb0 k) (< k nb1))
             (and (= k nb1)
                  (< po0 po1)
-                 (equal (emacs-speech-merge--tok-text p-toks po0)
-                        (emacs-speech-merge--tok-text base-toks (1- nb1))))
+                 (equal (stenel-merge--tok-text p-toks po0)
+                        (stenel-merge--tok-text base-toks (1- nb1))))
             (and (= k nb0)
                  (< po0 po1)
-                 (equal (emacs-speech-merge--tok-text p-toks (1- po1))
-                        (emacs-speech-merge--tok-text base-toks nb0)))))))))
+                 (equal (stenel-merge--tok-text p-toks (1- po1))
+                        (stenel-merge--tok-text base-toks nb0)))))))))
 
-(defun emacs-speech-merge--cluster-ops (base-toks ours-toks theirs-toks ops-ours ops-theirs)
+(defun stenel-merge--cluster-ops (base-toks ours-toks theirs-toks ops-ours ops-theirs)
   "Compute transitive-closure clusters of OPS-THEIRS and OPS-OURS.
 Returns sorted disjoint clusters containing at least one `theirs' op.
 Each cluster is a plist (:u0 :u1 :has-ours :items)."
@@ -501,7 +501,7 @@ Each cluster is a plist (:u0 :u1 :has-ours :items)."
       (dotimes (i cnt)
         (let ((xi (aref items i)))
           (cl-loop for j from (1+ i) below cnt do
-                   (when (emacs-speech-merge--ops-interact-p
+                   (when (stenel-merge--ops-interact-p
                           xi (aref items j) base-toks ours-toks theirs-toks)
                      (unite i j)))))
       ;; Step 2: Bounding-box closure until fixpoint so cluster intervals
@@ -576,7 +576,7 @@ Each cluster is a plist (:u0 :u1 :has-ours :items)."
                     (and (= (plist-get x :u0) (plist-get y :u0))
                          (< (plist-get x :u1) (plist-get y :u1))))))))))
 
-(defun emacs-speech-merge--build-boundary-maps (n-base ops)
+(defun stenel-merge--build-boundary-maps (n-base ops)
   "Build token-index boundary maps (LEFT . RIGHT) of length (1+ N-BASE).
 LEFT[k] is left of any pure insertion at base index k;
 RIGHT[k] is right of any pure insertion at base index k."
@@ -623,15 +623,15 @@ RIGHT[k] is right of any pure insertion at base index k."
             o (1+ o)))
     (cons left right)))
 
-(defun emacs-speech-merge--tok-idx-to-char (toks str idx)
+(defun stenel-merge--tok-idx-to-char (toks str idx)
   "Convert token boundary IDX (0..len(TOKS)) to char offset in STR."
   (let ((m (length toks)))
     (cond
      ((<= idx 0) 0)
      ((>= idx m) (length str))
-     (t (emacs-speech-merge--tok-start toks idx)))))
+     (t (stenel-merge--tok-start toks idx)))))
 
-(defun emacs-speech-merge--cluster-has-pure-ins-at-p (items source k)
+(defun stenel-merge--cluster-has-pure-ins-at-p (items source k)
   "Return non-nil if cluster ITEMS contains a SOURCE pure insertion at base K."
   (cl-some (lambda (it)
              (and (eq (car it) source)
@@ -640,28 +640,28 @@ RIGHT[k] is right of any pure insertion at base index k."
                   (< (aref (cdr it) 2) (aref (cdr it) 3))))
            items))
 
-(defun emacs-speech-merge-compute-hunks (base ours theirs)
+(defun stenel-merge-compute-hunks (base ours theirs)
   "Compute deterministic 3-way suggestion hunks for (BASE OURS THEIRS).
-Returns a list of `emacs-speech-merge--hunk' structs with 0-based
+Returns a list of `stenel-merge--hunk' structs with 0-based
 character offsets into OURS."
   (cond
    ;; Same-edit cancellation at segment level.
    ((equal ours theirs)
     nil)
    (t
-    (let* ((base-toks (emacs-speech-merge--tokenize base))
-           (ours-toks (emacs-speech-merge--tokenize ours))
-           (theirs-toks (emacs-speech-merge--tokenize theirs))
+    (let* ((base-toks (stenel-merge--tokenize base))
+           (ours-toks (stenel-merge--tokenize ours))
+           (theirs-toks (stenel-merge--tokenize theirs))
            (n-base (length base-toks))
            (n-ours (length ours-toks))
            (n-theirs (length theirs-toks)))
       ;; >400 token safeguard -> single segment hunk.
       (if (or (> n-base 400) (> n-ours 400) (> n-theirs 400))
-          (list (emacs-speech-merge--make-hunk
+          (list (stenel-merge--make-hunk
                  :beg 0 :end (length ours)
                  :new-text theirs
                  :kind 'conflict-suggestion))
-        (let* ((diff-ours (emacs-speech-merge--diff-tokens base-toks ours-toks))
+        (let* ((diff-ours (stenel-merge--diff-tokens base-toks ours-toks))
                (ops-ours (car diff-ours))
                (eq-ours (cdr diff-ours))
                (denom (max n-base n-ours))
@@ -669,24 +669,24 @@ character offsets into OURS."
                                (/ (float (- denom eq-ours)) (float denom)))))
           ;; >60% user rewrite -> single reviewable segment hunk.
           (if (> change-ratio 0.6)
-              (list (emacs-speech-merge--make-hunk
+              (list (stenel-merge--make-hunk
                      :beg 0 :end (length ours)
                      :new-text theirs
                      :kind 'conflict-suggestion))
-            (let* ((diff-theirs (emacs-speech-merge--diff-tokens base-toks theirs-toks))
+            (let* ((diff-theirs (stenel-merge--diff-tokens base-toks theirs-toks))
                    (raw-ops-theirs (car diff-theirs))
-                   (merged-theirs (emacs-speech-merge--merge-adjacent-theirs
+                   (merged-theirs (stenel-merge--merge-adjacent-theirs
                                    base-toks raw-ops-theirs))
-                   (clusters (emacs-speech-merge--cluster-ops
+                   (clusters (stenel-merge--cluster-ops
                               base-toks ours-toks theirs-toks
                               ops-ours merged-theirs))
-                   (o-maps (emacs-speech-merge--build-boundary-maps n-base ops-ours))
+                   (o-maps (stenel-merge--build-boundary-maps n-base ops-ours))
                    (o-left (car o-maps))
                    (o-right (cdr o-maps))
                    ;; Build `theirs' boundary maps from `merged-theirs' (the exact op
                    ;; list passed to `cluster-ops') so leading/trailing pure insertions
                    ;; folded into a merged op keep their full [t0, t1) slice.
-                   (t-maps (emacs-speech-merge--build-boundary-maps n-base merged-theirs))
+                   (t-maps (stenel-merge--build-boundary-maps n-base merged-theirs))
                    (t-left (car t-maps))
                    (t-right (cdr t-maps))
                    (hunks nil))
@@ -697,9 +697,9 @@ character offsets into OURS."
                        (items (plist-get cl :items))
                        (kind (if has-ours 'conflict-suggestion 'clean-suggestion))
                        ;; Reconstruct new_text strictly from full theirs slice over [u0, u1).
-                       (has-t-ins-u0 (emacs-speech-merge--cluster-has-pure-ins-at-p
+                       (has-t-ins-u0 (stenel-merge--cluster-has-pure-ins-at-p
                                       items 'theirs u0))
-                       (has-t-ins-u1 (emacs-speech-merge--cluster-has-pure-ins-at-p
+                       (has-t-ins-u1 (stenel-merge--cluster-has-pure-ins-at-p
                                       items 'theirs u1))
                        (t-start (if (or (= u0 u1) has-t-ins-u0)
                                     (aref t-left u0)
@@ -711,38 +711,38 @@ character offsets into OURS."
                         (if (>= t-start t-end)
                             ""
                           (substring theirs
-                                     (emacs-speech-merge--tok-start theirs-toks t-start)
-                                     (emacs-speech-merge--tok-end theirs-toks (1- t-end)))))
+                                     (stenel-merge--tok-start theirs-toks t-start)
+                                     (stenel-merge--tok-end theirs-toks (1- t-end)))))
                        ;; Project [u0, u1) onto `ours' char offsets.
                        (buf-beg nil)
                        (buf-end nil))
                   (cond
                    ;; Case A: u0 < u1.
                    ((< u0 u1)
-                    (let ((has-o-ins-u0 (emacs-speech-merge--cluster-has-pure-ins-at-p
+                    (let ((has-o-ins-u0 (stenel-merge--cluster-has-pure-ins-at-p
                                          items 'ours u0))
-                          (has-o-ins-u1 (emacs-speech-merge--cluster-has-pure-ins-at-p
+                          (has-o-ins-u1 (stenel-merge--cluster-has-pure-ins-at-p
                                          items 'ours u1)))
-                      (setq buf-beg (emacs-speech-merge--tok-idx-to-char
+                      (setq buf-beg (stenel-merge--tok-idx-to-char
                                      ours-toks ours
                                      (if has-o-ins-u0 (aref o-left u0) (aref o-right u0)))
-                            buf-end (emacs-speech-merge--tok-idx-to-char
+                            buf-end (stenel-merge--tok-idx-to-char
                                      ours-toks ours
                                      (if has-o-ins-u1 (aref o-right u1) (aref o-left u1))))))
                    ;; Case B: u0 == u1 and clean suggestion (zero-width pure insert).
                    ((eq kind 'clean-suggestion)
-                    (let ((off (emacs-speech-merge--tok-idx-to-char
+                    (let ((off (stenel-merge--tok-idx-to-char
                                 ours-toks ours (aref o-right u0))))
                       (setq buf-beg off
                             buf-end off)))
                    ;; Case C: u0 == u1 and conflict suggestion (same-point insertion).
                    (t
-                    (let* ((ins-l (emacs-speech-merge--tok-idx-to-char
+                    (let* ((ins-l (stenel-merge--tok-idx-to-char
                                    ours-toks ours (aref o-left u0)))
-                           (ins-r (emacs-speech-merge--tok-idx-to-char
+                           (ins-r (stenel-merge--tok-idx-to-char
                                    ours-toks ours (aref o-right u0)))
                            (user-ins (substring ours ins-l ins-r)))
-                      (if (and (emacs-speech-merge--whitespace-tok-p user-ins)
+                      (if (and (stenel-merge--whitespace-tok-p user-ins)
                                (not (equal user-ins new-text)))
                           ;; Preserve user's manual line break / whitespace; suggest zero-width
                           ;; insertion at ins_l (before the newline/whitespace).
@@ -754,7 +754,7 @@ character offsets into OURS."
                               buf-end ins-r)))))
                   ;; Same-edit cancellation per hunk.
                   (unless (equal (substring ours buf-beg buf-end) new-text)
-                    (push (emacs-speech-merge--make-hunk
+                    (push (stenel-merge--make-hunk
                            :beg buf-beg :end buf-end
                            :new-text new-text :kind kind)
                           hunks))))
@@ -762,25 +762,25 @@ character offsets into OURS."
 
 ;;; 4. Overlay Mounting, Registry & Automatic Hook Cleanup
 
-(defun emacs-speech-merge--maybe-remove-hooks ()
-  "Remove buffer-local hooks when `emacs-speech-merge--records' is empty."
-  (when (null emacs-speech-merge--records)
-    (remove-hook 'after-change-functions #'emacs-speech-merge--after-change t)
-    (remove-hook 'change-major-mode-hook #'emacs-speech-merge--clear-all t)))
+(defun stenel-merge--maybe-remove-hooks ()
+  "Remove buffer-local hooks when `stenel-merge--records' is empty."
+  (when (null stenel-merge--records)
+    (remove-hook 'after-change-functions #'stenel-merge--after-change t)
+    (remove-hook 'change-major-mode-hook #'stenel-merge--clear-all t)))
 
-(defun emacs-speech-merge--finalize-record (rec)
+(defun stenel-merge--finalize-record (rec)
   "Delete parent seg-ov of REC, remove REC from registry, and notify callback."
-  (let ((seg-ov (emacs-speech-merge--record-seg-ov rec))
-        (seg-id (emacs-speech-merge--record-seg-id rec))
-        (on-empty (emacs-speech-merge--record-on-empty-fn rec)))
-    (dolist (ov (emacs-speech-merge--record-suggestion-overlays rec))
+  (let ((seg-ov (stenel-merge--record-seg-ov rec))
+        (seg-id (stenel-merge--record-seg-id rec))
+        (on-empty (stenel-merge--record-on-empty-fn rec)))
+    (dolist (ov (stenel-merge--record-suggestion-overlays rec))
       (when (overlay-buffer ov)
         (delete-overlay ov)))
-    (setf (emacs-speech-merge--record-suggestion-overlays rec) nil)
+    (setf (stenel-merge--record-suggestion-overlays rec) nil)
     (when (and seg-ov (overlay-buffer seg-ov))
       (let ((ov-buf (overlay-buffer seg-ov)))
-        (overlay-put seg-ov 'emacs-speech-resolved t)
-        (overlay-put seg-ov 'emacs-speech-final-text
+        (overlay-put seg-ov 'stenel-resolved t)
+        (overlay-put seg-ov 'stenel-final-text
                      (with-current-buffer ov-buf
                        (save-restriction
                          (widen)
@@ -788,93 +788,93 @@ character offsets into OURS."
                           (buffer-substring-no-properties
                            (overlay-start seg-ov) (overlay-end seg-ov)))))))
       (delete-overlay seg-ov))
-    (setq emacs-speech-merge--records (delq rec emacs-speech-merge--records))
+    (setq stenel-merge--records (delq rec stenel-merge--records))
     (when on-empty
       (ignore-errors (funcall on-empty seg-id)))
-    (emacs-speech-merge--maybe-remove-hooks)))
+    (stenel-merge--maybe-remove-hooks)))
 
-(defun emacs-speech-merge--prune-record (rec)
+(defun stenel-merge--prune-record (rec)
   "Drop dead suggestion overlays from REC and finalize REC if none remain."
-  (let ((seg-ov (emacs-speech-merge--record-seg-ov rec)))
+  (let ((seg-ov (stenel-merge--record-seg-ov rec)))
     (if (not (and seg-ov (overlay-buffer seg-ov)))
-        (emacs-speech-merge--finalize-record rec)
+        (stenel-merge--finalize-record rec)
       (let ((alive (cl-remove-if-not #'overlay-buffer
-                                     (emacs-speech-merge--record-suggestion-overlays rec))))
-        (setf (emacs-speech-merge--record-suggestion-overlays rec) alive)
+                                     (stenel-merge--record-suggestion-overlays rec))))
+        (setf (stenel-merge--record-suggestion-overlays rec) alive)
         (when (null alive)
-          (emacs-speech-merge--finalize-record rec))))))
+          (stenel-merge--finalize-record rec))))))
 
-(defun emacs-speech-merge--on-suggestion-modified (ov after _beg _end &optional _len)
+(defun stenel-merge--on-suggestion-modified (ov after _beg _end &optional _len)
   "Delete suggestion OV on manual user edits (never during internal edits)."
   (when (and after
-             (not emacs-speech--internal-edit-p)
+             (not stenel--internal-edit-p)
              (overlay-buffer ov))
     (delete-overlay ov)))
 
-(defun emacs-speech-merge--after-change (_beg _end _len)
+(defun stenel-merge--after-change (_beg _end _len)
   "Sweep evaporated or deleted overlays from buffer-local registry."
-  (when (and (not emacs-speech--internal-edit-p)
-             emacs-speech-merge--records)
-    (dolist (rec (copy-sequence emacs-speech-merge--records))
-      (emacs-speech-merge--prune-record rec))
-    (emacs-speech-merge--maybe-remove-hooks)))
+  (when (and (not stenel--internal-edit-p)
+             stenel-merge--records)
+    (dolist (rec (copy-sequence stenel-merge--records))
+      (stenel-merge--prune-record rec))
+    (stenel-merge--maybe-remove-hooks)))
 
-(defun emacs-speech-merge--clear-all ()
+(defun stenel-merge--clear-all ()
   "Clear all pending conflict suggestions in the current buffer."
-  (when emacs-speech-merge--records
-    (dolist (rec (copy-sequence emacs-speech-merge--records))
-      (emacs-speech-merge--finalize-record rec))
-    (setq emacs-speech-merge--records nil))
-  (emacs-speech-merge--maybe-remove-hooks))
+  (when stenel-merge--records
+    (dolist (rec (copy-sequence stenel-merge--records))
+      (stenel-merge--finalize-record rec))
+    (setq stenel-merge--records nil))
+  (stenel-merge--maybe-remove-hooks))
 
-(defun emacs-speech-merge--find-record (seg-id)
+(defun stenel-merge--find-record (seg-id)
   "Return the buffer-local merge record matching SEG-ID, or nil."
-  (cl-find-if (lambda (r) (equal (emacs-speech-merge--record-seg-id r) seg-id))
-              emacs-speech-merge--records))
+  (cl-find-if (lambda (r) (equal (stenel-merge--record-seg-id r) seg-id))
+              stenel-merge--records))
 
-(defun emacs-speech-merge-cleanup-segment (buffer seg-id)
+(defun stenel-merge-cleanup-segment (buffer seg-id)
   "Delete all child suggestion overlays and registry record for SEG-ID in BUFFER.
 Leaves the parent `seg-ov' intact for the caller to manage or delete.
 Invokes the record's `on-empty-fn' and removes buffer-local hooks when
 the registry becomes empty.  Returns non-nil if a record was cleaned."
   (when (buffer-live-p buffer)
     (with-current-buffer buffer
-      (let ((rec (emacs-speech-merge--find-record seg-id)))
+      (let ((rec (stenel-merge--find-record seg-id)))
         (when rec
-          (let ((on-empty (emacs-speech-merge--record-on-empty-fn rec)))
-            (dolist (ov (emacs-speech-merge--record-suggestion-overlays rec))
+          (let ((on-empty (stenel-merge--record-on-empty-fn rec)))
+            (dolist (ov (stenel-merge--record-suggestion-overlays rec))
               (when (overlay-buffer ov)
                 (delete-overlay ov)))
-            (setf (emacs-speech-merge--record-suggestion-overlays rec) nil)
-            (setq emacs-speech-merge--records
-                  (delq rec emacs-speech-merge--records))
+            (setf (stenel-merge--record-suggestion-overlays rec) nil)
+            (setq stenel-merge--records
+                  (delq rec stenel-merge--records))
             (when on-empty
               (ignore-errors (funcall on-empty seg-id)))
-            (emacs-speech-merge--maybe-remove-hooks)
+            (stenel-merge--maybe-remove-hooks)
             t))))))
 
-(cl-defun emacs-speech-merge-mount-conflict (seg-ov seg-id revision base ours theirs &optional on-empty-fn)
+(cl-defun stenel-merge-mount-conflict (seg-ov seg-id revision base ours theirs &optional on-empty-fn)
   "Compute and mount inline conflict suggestions for SEG-ID on SEG-OV.
 Must be called with the target buffer current.  If an older record
 for SEG-ID exists, its suggestion overlays are deleted before mounting.
 Returns the list of mounted suggestion overlays, or nil if none."
-  (let ((existing (emacs-speech-merge--find-record seg-id)))
-    (when (and existing (<= revision (emacs-speech-merge--record-revision existing)))
-      (cl-return-from emacs-speech-merge-mount-conflict nil))
+  (let ((existing (stenel-merge--find-record seg-id)))
+    (when (and existing (<= revision (stenel-merge--record-revision existing)))
+      (cl-return-from stenel-merge-mount-conflict nil))
     (when existing
       ;; Higher revision replaces existing suggestions without deleting seg-ov.
-      (dolist (ov (emacs-speech-merge--record-suggestion-overlays existing))
+      (dolist (ov (stenel-merge--record-suggestion-overlays existing))
         (when (overlay-buffer ov)
           (delete-overlay ov)))
-      (setq emacs-speech-merge--records
-            (delq existing emacs-speech-merge--records))))
-  (let ((hunks (emacs-speech-merge-compute-hunks base ours theirs)))
+      (setq stenel-merge--records
+            (delq existing stenel-merge--records))))
+  (let ((hunks (stenel-merge-compute-hunks base ours theirs)))
     (if (null hunks)
         (progn
           (when (and seg-ov (overlay-buffer seg-ov))
             (let ((ov-buf (overlay-buffer seg-ov)))
-              (overlay-put seg-ov 'emacs-speech-resolved t)
-              (overlay-put seg-ov 'emacs-speech-final-text
+              (overlay-put seg-ov 'stenel-resolved t)
+              (overlay-put seg-ov 'stenel-final-text
                            (with-current-buffer ov-buf
                              (save-restriction
                                (widen)
@@ -884,7 +884,7 @@ Returns the list of mounted suggestion overlays, or nil if none."
             (delete-overlay seg-ov))
           (when on-empty-fn
             (funcall on-empty-fn seg-id))
-          (emacs-speech-merge--maybe-remove-hooks)
+          (stenel-merge--maybe-remove-hooks)
           nil)
       (let ((mounted nil)
             (buf (current-buffer)))
@@ -892,10 +892,10 @@ Returns the list of mounted suggestion overlays, or nil if none."
           (widen)
           (let ((seg-start (overlay-start seg-ov)))
             (dolist (h hunks)
-              (let* ((buf-beg (+ seg-start (emacs-speech-merge--hunk-beg h)))
-                     (buf-end (+ seg-start (emacs-speech-merge--hunk-end h)))
-                     (new-text (emacs-speech-merge--hunk-new-text h))
-                     (kind (emacs-speech-merge--hunk-kind h))
+              (let* ((buf-beg (+ seg-start (stenel-merge--hunk-beg h)))
+                     (buf-end (+ seg-start (stenel-merge--hunk-end h)))
+                     (new-text (stenel-merge--hunk-new-text h))
+                     (kind (stenel-merge--hunk-kind h))
                      (conflict-p (eq kind 'conflict-suggestion))
                      (ov nil))
                 (if (= buf-beg buf-end)
@@ -903,61 +903,61 @@ Returns the list of mounted suggestion overlays, or nil if none."
                     (progn
                       (setq ov (make-overlay buf-beg buf-beg buf nil nil))
                       (overlay-put ov 'priority '(nil . 20))
-                      (overlay-put ov 'emacs-speech-suggestion-p t)
-                      (overlay-put ov 'emacs-speech-pure-insert t)
-                      (overlay-put ov 'emacs-speech-hunk-kind kind)
-                      (overlay-put ov 'emacs-speech-new-text new-text)
-                      (overlay-put ov 'emacs-speech-seg-id seg-id)
+                      (overlay-put ov 'stenel-suggestion-p t)
+                      (overlay-put ov 'stenel-pure-insert t)
+                      (overlay-put ov 'stenel-hunk-kind kind)
+                      (overlay-put ov 'stenel-new-text new-text)
+                      (overlay-put ov 'stenel-seg-id seg-id)
                       (overlay-put ov 'after-string
                                    (propertize
                                     (concat " +" new-text)
                                     'face (if conflict-p
-                                              'emacs-speech-conflict-after-face
-                                            'emacs-speech-insert-face)))
+                                              'stenel-conflict-after-face
+                                            'stenel-insert-face)))
                       (overlay-put ov 'insert-in-front-hooks
-                                   (list #'emacs-speech-merge--on-suggestion-modified))
+                                   (list #'stenel-merge--on-suggestion-modified))
                       (overlay-put ov 'insert-behind-hooks
-                                   (list #'emacs-speech-merge--on-suggestion-modified))
+                                   (list #'stenel-merge--on-suggestion-modified))
                       (overlay-put ov 'modification-hooks
-                                   (list #'emacs-speech-merge--on-suggestion-modified)))
+                                   (list #'stenel-merge--on-suggestion-modified)))
                   ;; Non-zero-width replacement or deletion: (t, nil), evaporate=t.
                   (setq ov (make-overlay buf-beg buf-end buf t nil))
                   (overlay-put ov 'evaporate t)
                   (overlay-put ov 'priority '(nil . 20))
-                  (overlay-put ov 'emacs-speech-suggestion-p t)
-                  (overlay-put ov 'emacs-speech-hunk-kind kind)
-                  (overlay-put ov 'emacs-speech-new-text new-text)
-                  (overlay-put ov 'emacs-speech-seg-id seg-id)
+                  (overlay-put ov 'stenel-suggestion-p t)
+                  (overlay-put ov 'stenel-hunk-kind kind)
+                  (overlay-put ov 'stenel-new-text new-text)
+                  (overlay-put ov 'stenel-seg-id seg-id)
                   (overlay-put ov 'face (if conflict-p
-                                            'emacs-speech-conflict-face
-                                          'emacs-speech-delete-face))
+                                            'stenel-conflict-face
+                                          'stenel-delete-face))
                   (overlay-put ov 'after-string
                                (propertize
                                 (if (string-empty-p new-text)
                                     " [删]"
                                   (concat " → " new-text))
                                 'face (cond
-                                       (conflict-p 'emacs-speech-conflict-after-face)
-                                       ((string-empty-p new-text) 'emacs-speech-delete-face)
-                                       (t 'emacs-speech-insert-face))))
+                                       (conflict-p 'stenel-conflict-after-face)
+                                       ((string-empty-p new-text) 'stenel-delete-face)
+                                       (t 'stenel-insert-face))))
                   (overlay-put ov 'modification-hooks
-                               (list #'emacs-speech-merge--on-suggestion-modified)))
+                               (list #'stenel-merge--on-suggestion-modified)))
                 (push ov mounted)))))
         (setq mounted (nreverse mounted))
-        (push (emacs-speech-merge--make-record
+        (push (stenel-merge--make-record
                :seg-id seg-id
                :revision revision
                :seg-ov seg-ov
                :suggestion-overlays mounted
                :on-empty-fn on-empty-fn)
-              emacs-speech-merge--records)
-        (add-hook 'after-change-functions #'emacs-speech-merge--after-change nil t)
-        (add-hook 'change-major-mode-hook #'emacs-speech-merge--clear-all nil t)
+              stenel-merge--records)
+        (add-hook 'after-change-functions #'stenel-merge--after-change nil t)
+        (add-hook 'change-major-mode-hook #'stenel-merge--clear-all nil t)
         mounted))))
 
 ;;; 5. Two-Level Overlay Lookup & Six Plain M-x Commands
 
-(defun emacs-speech-merge--suggestion-at-point ()
+(defun stenel-merge--suggestion-at-point ()
   "Locate suggestion overlay at point using two-level union lookup.
 Level 1: deduplicated union of `(overlays-in p p)' and `(overlays-at p)'.
 Level 2 (fallback when Level 1 is empty and p > point-min):
@@ -966,18 +966,18 @@ Level 2 (fallback when Level 1 is empty and p > point-min):
          (level1 nil))
     ;; Level 1: (overlays-in p p) U (overlays-at p).
     (dolist (ov (overlays-in p p))
-      (when (overlay-get ov 'emacs-speech-suggestion-p)
+      (when (overlay-get ov 'stenel-suggestion-p)
         (cl-pushnew ov level1 :test #'eq)))
     (dolist (ov (overlays-at p))
-      (when (overlay-get ov 'emacs-speech-suggestion-p)
+      (when (overlay-get ov 'stenel-suggestion-p)
         (cl-pushnew ov level1 :test #'eq)))
     (cond
      (level1
       ;; Deterministic pick: prefer pure-insert at p, then earliest start / smallest span.
       (car (sort level1
                  (lambda (a b)
-                   (let ((pa (and (overlay-get a 'emacs-speech-pure-insert) t))
-                         (pb (and (overlay-get b 'emacs-speech-pure-insert) t)))
+                   (let ((pa (and (overlay-get a 'stenel-pure-insert) t))
+                         (pb (and (overlay-get b 'stenel-pure-insert) t)))
                      (cond
                       ((and pa (not pb)) t)
                       ((and pb (not pa)) nil)
@@ -988,33 +988,33 @@ Level 2 (fallback when Level 1 is empty and p > point-min):
      ((> p (point-min))
       (cl-find-if
        (lambda (ov)
-         (and (overlay-get ov 'emacs-speech-suggestion-p)
-              (not (overlay-get ov 'emacs-speech-pure-insert))
+         (and (overlay-get ov 'stenel-suggestion-p)
+              (not (overlay-get ov 'stenel-pure-insert))
               (= (overlay-end ov) p)))
        (overlays-at (1- p))))
      (t nil))))
 
-(defun emacs-speech-merge--record-at-point ()
+(defun stenel-merge--record-at-point ()
   "Locate active conflict segment record at point."
-  (let ((sugg (emacs-speech-merge--suggestion-at-point)))
+  (let ((sugg (stenel-merge--suggestion-at-point)))
     (if sugg
-        (emacs-speech-merge--find-record (overlay-get sugg 'emacs-speech-seg-id))
+        (stenel-merge--find-record (overlay-get sugg 'stenel-seg-id))
       (let* ((p (point))
              (cand-ovs (append (overlays-at p)
                                (when (> p (point-min))
                                  (overlays-at (1- p))))))
         (cl-loop for ov in cand-ovs
-                 for sid = (overlay-get ov 'emacs-speech-segment-id)
-                 for rec = (and sid (emacs-speech-merge--find-record sid))
+                 for sid = (overlay-get ov 'stenel-segment-id)
+                 for rec = (and sid (stenel-merge--find-record sid))
                  when rec return rec)))))
 
-(defun emacs-speech-merge--apply-one-overlay (ov seg-ov)
+(defun stenel-merge--apply-one-overlay (ov seg-ov)
   "Apply suggestion OV in the current buffer while preserving SEG-OV bounds.
-Must be called with `emacs-speech--internal-edit-p' bound to t.
+Must be called with `stenel--internal-edit-p' bound to t.
 Returns non-nil if the edit succeeded and OV was deleted."
   (when (eq (overlay-buffer ov) (current-buffer))
-    (let* ((pure-insert-p (overlay-get ov 'emacs-speech-pure-insert))
-           (new-text (or (overlay-get ov 'emacs-speech-new-text) ""))
+    (let* ((pure-insert-p (overlay-get ov 'stenel-pure-insert))
+           (new-text (or (overlay-get ov 'stenel-new-text) ""))
            (beg (overlay-start ov))
            (end (overlay-end ov))
            (seg-live (and seg-ov (eq (overlay-buffer seg-ov) (current-buffer))))
@@ -1059,7 +1059,7 @@ Returns non-nil if the edit succeeded and OV was deleted."
                   (delete-overlay ov))
                 (setq applied-ok t))
             ((buffer-read-only text-read-only)
-             (message "emacs-speech: 目标区域只读，无法应用建议 (%s)"
+             (message "stenel: 目标区域只读，无法应用建议 (%s)"
                       (error-message-string err))))
         (when (and seg-live (overlay-buffer seg-ov))
           (let ((sb (marker-position m-seg-beg))
@@ -1076,16 +1076,16 @@ Returns non-nil if the edit succeeded and OV was deleted."
       applied-ok)))
 
 ;;;###autoload
-(defun emacs-speech-accept-hunk ()
+(defun stenel-accept-hunk ()
   "Accept the inline correction suggestion at point."
   (interactive)
-  (let ((ov (emacs-speech-merge--suggestion-at-point)))
+  (let ((ov (stenel-merge--suggestion-at-point)))
     (unless ov
-      (user-error "emacs-speech: 当前光标处没有待处理的纠正建议"))
-    (let* ((seg-id (overlay-get ov 'emacs-speech-seg-id))
-           (rec (emacs-speech-merge--find-record seg-id))
-           (seg-ov (and rec (emacs-speech-merge--record-seg-ov rec)))
-           (emacs-speech--internal-edit-p t)
+      (user-error "stenel: 当前光标处没有待处理的纠正建议"))
+    (let* ((seg-id (overlay-get ov 'stenel-seg-id))
+           (rec (stenel-merge--find-record seg-id))
+           (seg-ov (and rec (stenel-merge--record-seg-ov rec)))
+           (stenel--internal-edit-p t)
            (ok nil))
       (save-restriction
         (widen)
@@ -1093,47 +1093,47 @@ Returns non-nil if the edit succeeded and OV was deleted."
             (progn
               (undo-boundary)
               (with-undo-amalgamate
-                (setq ok (emacs-speech-merge--apply-one-overlay ov seg-ov))))
+                (setq ok (stenel-merge--apply-one-overlay ov seg-ov))))
           (undo-boundary)))
       (when (and ok rec)
-        (emacs-speech-merge--prune-record rec)))))
+        (stenel-merge--prune-record rec)))))
 
 ;;;###autoload
-(defun emacs-speech-reject-hunk ()
+(defun stenel-reject-hunk ()
   "Reject and remove the inline correction suggestion at point."
   (interactive)
-  (let ((ov (emacs-speech-merge--suggestion-at-point)))
+  (let ((ov (stenel-merge--suggestion-at-point)))
     (unless ov
-      (user-error "emacs-speech: 当前光标处没有待处理的纠正建议"))
-    (let* ((seg-id (overlay-get ov 'emacs-speech-seg-id))
-           (rec (emacs-speech-merge--find-record seg-id)))
+      (user-error "stenel: 当前光标处没有待处理的纠正建议"))
+    (let* ((seg-id (overlay-get ov 'stenel-seg-id))
+           (rec (stenel-merge--find-record seg-id)))
       (when (overlay-buffer ov)
         (delete-overlay ov))
       (when rec
-        (emacs-speech-merge--prune-record rec)))))
+        (stenel-merge--prune-record rec)))))
 
 ;;;###autoload
-(defun emacs-speech-accept-clean-hunks ()
+(defun stenel-accept-clean-hunks ()
   "Accept all non-conflicting suggestions in the conflict segment at point."
   (interactive)
-  (let ((rec (emacs-speech-merge--record-at-point)))
+  (let ((rec (stenel-merge--record-at-point)))
     (unless rec
-      (user-error "emacs-speech: 当前光标处没有待处理的冲突段落"))
-    (let* ((seg-ov (emacs-speech-merge--record-seg-ov rec))
+      (user-error "stenel: 当前光标处没有待处理的冲突段落"))
+    (let* ((seg-ov (stenel-merge--record-seg-ov rec))
            (clean-ovs
             (sort
              (cl-remove-if-not
               (lambda (ov)
                 (and (eq (overlay-buffer ov) (current-buffer))
-                     (eq (overlay-get ov 'emacs-speech-hunk-kind) 'clean-suggestion)))
-              (emacs-speech-merge--record-suggestion-overlays rec))
+                     (eq (overlay-get ov 'stenel-hunk-kind) 'clean-suggestion)))
+              (stenel-merge--record-suggestion-overlays rec))
              (lambda (a b)
                (or (> (overlay-start a) (overlay-start b))
                    (and (= (overlay-start a) (overlay-start b))
                         (> (overlay-end a) (overlay-end b))))))))
       (if (null clean-ovs)
-          (message "emacs-speech: 当前段落没有可一键接受的无冲突建议")
-        (let ((emacs-speech--internal-edit-p t))
+          (message "stenel: 当前段落没有可一键接受的无冲突建议")
+        (let ((stenel--internal-edit-p t))
           (save-restriction
             (widen)
             (unwind-protect
@@ -1141,24 +1141,24 @@ Returns non-nil if the edit succeeded and OV was deleted."
                   (undo-boundary)
                   (with-undo-amalgamate
                     (dolist (ov clean-ovs)
-                      (emacs-speech-merge--apply-one-overlay ov seg-ov))))
+                      (stenel-merge--apply-one-overlay ov seg-ov))))
               (undo-boundary))))
-        (emacs-speech-merge--prune-record rec)))))
+        (stenel-merge--prune-record rec)))))
 
 ;;;###autoload
-(defun emacs-speech-reject-segment ()
+(defun stenel-reject-segment ()
   "Reject all pending suggestions in the conflict segment at point."
   (interactive)
-  (let ((rec (emacs-speech-merge--record-at-point)))
+  (let ((rec (stenel-merge--record-at-point)))
     (unless rec
-      (user-error "emacs-speech: 当前光标处没有待处理的冲突段落"))
-    (emacs-speech-merge--finalize-record rec)))
+      (user-error "stenel: 当前光标处没有待处理的冲突段落"))
+    (stenel-merge--finalize-record rec)))
 
-(defun emacs-speech-merge--all-suggestions-sorted ()
+(defun stenel-merge--all-suggestions-sorted ()
   "Return all live suggestion overlays in current buffer sorted by start."
   (sort
    (cl-remove-if-not
-    (lambda (ov) (overlay-get ov 'emacs-speech-suggestion-p))
+    (lambda (ov) (overlay-get ov 'stenel-suggestion-p))
     (overlays-in (point-min) (point-max)))
    (lambda (a b)
      (or (< (overlay-start a) (overlay-start b))
@@ -1166,26 +1166,26 @@ Returns non-nil if the edit succeeded and OV was deleted."
               (< (overlay-end a) (overlay-end b)))))))
 
 ;;;###autoload
-(defun emacs-speech-next-hunk ()
+(defun stenel-next-hunk ()
   "Move point to the start of the next pending suggestion in the current buffer."
   (interactive)
   (let* ((p (point))
          (next (cl-find-if (lambda (ov) (> (overlay-start ov) p))
-                           (emacs-speech-merge--all-suggestions-sorted))))
+                           (stenel-merge--all-suggestions-sorted))))
     (if next
         (goto-char (overlay-start next))
-      (message "emacs-speech: 后面没有更多待处理建议"))))
+      (message "stenel: 后面没有更多待处理建议"))))
 
 ;;;###autoload
-(defun emacs-speech-prev-hunk ()
+(defun stenel-prev-hunk ()
   "Move point to the start of the previous pending suggestion in buffer."
   (interactive)
   (let* ((p (point))
          (prev (cl-find-if (lambda (ov) (< (overlay-start ov) p))
-                           (nreverse (emacs-speech-merge--all-suggestions-sorted)))))
+                           (nreverse (stenel-merge--all-suggestions-sorted)))))
     (if prev
         (goto-char (overlay-start prev))
-      (message "emacs-speech: 前面没有更多待处理建议"))))
+      (message "stenel: 前面没有更多待处理建议"))))
 
-(provide 'emacs-speech-merge)
-;;; emacs-speech-merge.el ends here
+(provide 'stenel-merge)
+;;; stenel-merge.el ends here
