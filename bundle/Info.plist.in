@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>Emacs Speech Helper</string>
+	<key>CFBundleExecutable</key>
+	<string>emacs-speech-helper</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.dragonshock.emacs-speech.helper</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>Emacs Speech Helper</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>@VERSION@</string>
+	<key>CFBundleVersion</key>
+	<string>@BUILD_VERSION@</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>@MIN_MACOS_VERSION@</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Emacs Speech Helper 在会议模式（emacs-meeting）下需要访问本地麦克风，以便在 Emacs 中进行实时语音转写与纠错。</string>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>Emacs Speech Helper 需要采集系统音频（不录制屏幕画面）：会议模式下仅作本地回声消除（AEC）参考信号且用完即弃；语音字幕模式（emacs-voice）下用于实时转写主机播放的视频或音频。</string>
+</dict>
+</plist>

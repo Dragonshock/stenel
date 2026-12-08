@@ -1,0 +1,569 @@
+//! Shared credentials resolution, graceful offline degradation, and unified model asset path
+//! lookup for `emacs-speech-core`.
+//!
+//! Zero hardcoded user home paths: all home-relative defaults are derived strictly from
+//! `std::env::var_os("HOME")` / `XDG_CONFIG_HOME` / `XDG_DATA_HOME`.
+
+use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Default cloud ASR gateway base URL.
+pub const DEFAULT_ASR_BASE_URL: &str = "https://ai.ctaigw.cn";
+
+/// Default LLM corrector gateway base URL.
+pub const DEFAULT_CORRECTION_API_BASE: &str = "https://ai.ctaigw.cn";
+
+/// Canonical Silero VAD 16 kHz ONNX filename.
+pub const SILERO_VAD_FILENAME: &str = "silero_vad_16k.onnx";
+
+/// Canonical GTCRN causal speech denoiser ONNX filename (voice mode sidechain).
+pub const GTCRN_MODEL_FILENAME: &str = "gtcrn_simple.onnx";
+
+/// Canonical local streaming Paraformer INT8 model directory name.
+pub const PARAFORMER_MODEL_SUBDIR: &str =
+    "sherpa-onnx-streaming-paraformer-trilingual-zh-cantonese-en";
+
+/// Required Paraformer INT8 files inside [`PARAFORMER_MODEL_SUBDIR`].
+pub const PARAFORMER_FILE_ENCODER: &str = "encoder.int8.onnx";
+pub const PARAFORMER_FILE_DECODER: &str = "decoder.int8.onnx";
+pub const PARAFORMER_FILE_TOKENS: &str = "tokens.txt";
+
+/// Environment variable overriding the unified models root directory.
+pub const EMACS_SPEECH_MODELS_DIR_ENV: &str = "EMACS_SPEECH_MODELS_DIR";
+
+/// Environment variable overriding the credentials file path.
+pub const EMACS_SPEECH_CREDENTIALS_PATH_ENV: &str = "EMACS_SPEECH_CREDENTIALS_PATH";
+
+/// Environment variables overriding the GTCRN model file path.
+pub const ES_GTCRN_MODEL_PATH_ENV: &str = "ES_GTCRN_MODEL_PATH";
+pub const EVS_GTCRN_MODEL_PATH_ENV: &str = "EVS_GTCRN_MODEL_PATH";
+
+/// Environment variables overriding the local Paraformer model directory.
+pub const ES_LOCAL_ASR_MODEL_DIR_ENV: &str = "ES_LOCAL_ASR_MODEL_DIR";
+pub const EVS_LOCAL_ASR_MODEL_DIR_ENV: &str = "EVS_LOCAL_ASR_MODEL_DIR";
+pub const LOCAL_ASR_MODEL_DIR_ENV: &str = "LOCAL_ASR_MODEL_DIR";
+
+/// Return `$HOME` when set and non-empty (never falls back to any hardcoded username).
+pub fn user_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Return `${XDG_CONFIG_HOME:-$HOME/.config}` if resolvable.
+pub fn xdg_config_home() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(xdg));
+    }
+    user_home_dir().map(|h| h.join(".config"))
+}
+
+/// Return `${XDG_DATA_HOME:-$HOME/.local/share}` if resolvable.
+pub fn xdg_data_home() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(xdg));
+    }
+    user_home_dir().map(|h| h.join(".local").join("share"))
+}
+
+/// Expand a leading `~` or `~/` path segment using `$HOME`.
+pub fn expand_tilde(path: &Path) -> PathBuf {
+    let Some(raw) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    if raw == "~" {
+        return user_home_dir().unwrap_or_else(|| path.to_path_buf());
+    }
+    if let Some(rest) = raw.strip_prefix("~/")
+        && let Some(home) = user_home_dir()
+    {
+        return home.join(rest);
+    }
+    path.to_path_buf()
+}
+
+/// Primary credentials file path (`${XDG_CONFIG_HOME:-$HOME/.config}/emacs-speech/credentials.env`).
+pub fn primary_credentials_path() -> Option<PathBuf> {
+    xdg_config_home().map(|d| d.join("emacs-speech").join("credentials.env"))
+}
+
+/// Read-only fallback credentials file path (`${XDG_CONFIG_HOME:-$HOME/.config}/emacs-meeting/credentials.env`).
+pub fn fallback_credentials_path() -> Option<PathBuf> {
+    xdg_config_home().map(|d| d.join("emacs-meeting").join("credentials.env"))
+}
+
+/// Primary XDG unified models root (`${XDG_DATA_HOME:-$HOME/.local/share}/emacs-speech/models`).
+pub fn primary_xdg_models_dir() -> Option<PathBuf> {
+    xdg_data_home().map(|d| d.join("emacs-speech").join("models"))
+}
+
+/// Read-only legacy models root (`$HOME/Library/Application Support/EmacsVideoSubHelper/models`).
+pub fn legacy_video_sub_models_dir() -> Option<PathBuf> {
+    user_home_dir().map(|h| {
+        h.join("Library")
+            .join("Application Support")
+            .join("EmacsVideoSubHelper")
+            .join("models")
+    })
+}
+
+/// Read-only legacy models root (`$HOME/Library/Application Support/EmacsMeetingHelper/models`).
+pub fn legacy_meeting_models_dir() -> Option<PathBuf> {
+    user_home_dir().map(|h| {
+        h.join("Library")
+            .join("Application Support")
+            .join("EmacsMeetingHelper")
+            .join("models")
+    })
+}
+
+/// Derive Helper Bundle `Contents/Resources` directory from an executable path
+/// (`.../Contents/MacOS/<bin>` -> `.../Contents/Resources`) purely in Rust.
+pub fn bundle_resources_dir_from_exe(executable_path: &Path) -> Option<PathBuf> {
+    let macos_dir = executable_path.parent()?;
+    let contents_dir = macos_dir.parent()?;
+    let resources = contents_dir.join("Resources");
+    resources.is_dir().then_some(resources)
+}
+
+/// Resolved API credentials for cloud ASR and LLM correction.
+///
+/// Missing credentials never fail startup: `asr_api_key == None` smoothly engages
+/// pure-local offline Paraformer mode (`is_offline_local_only() == true`).
+///
+/// Custom `Debug` strictly redacts all API keys to `"<redacted>"`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ResolvedCredentials {
+    pub asr_api_key: Option<String>,
+    pub asr_base_url: String,
+    pub correction_api_key: Option<String>,
+    pub correction_api_base: String,
+    pub matched_file: Option<PathBuf>,
+}
+
+impl ResolvedCredentials {
+    /// Returns `true` when no cloud ASR API key is available and the session must run in
+    /// pure-local offline Paraformer mode.
+    #[inline]
+    pub fn is_offline_local_only(&self) -> bool {
+        self.asr_api_key.is_none()
+    }
+}
+
+impl fmt::Debug for ResolvedCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResolvedCredentials")
+            .field(
+                "asr_api_key",
+                &self.asr_api_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("asr_base_url", &self.asr_base_url)
+            .field(
+                "correction_api_key",
+                &self.correction_api_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("correction_api_base", &self.correction_api_base)
+            .field("matched_file", &self.matched_file)
+            .finish()
+    }
+}
+
+impl Default for ResolvedCredentials {
+    fn default() -> Self {
+        Self {
+            asr_api_key: None,
+            asr_base_url: DEFAULT_ASR_BASE_URL.to_owned(),
+            correction_api_key: None,
+            correction_api_base: DEFAULT_CORRECTION_API_BASE.to_owned(),
+            matched_file: None,
+        }
+    }
+}
+
+/// Parse simple `KEY=VALUE` lines from a `credentials.env` file (ignoring blanks, `#` comments,
+/// optional `export ` prefix, and matching surrounding single/double quotes).
+pub fn parse_env_file_contents(contents: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for raw_line in contents.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let line = trimmed
+            .strip_prefix("export ")
+            .or_else(|| trimmed.strip_prefix("export\t"))
+            .unwrap_or(trimmed)
+            .trim_start();
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let mut val = v.trim();
+        if val.len() >= 2
+            && ((val.starts_with('"') && val.ends_with('"'))
+                || (val.starts_with('\'') && val.ends_with('\'')))
+        {
+            val = &val[1..val.len() - 1];
+        }
+        if !val.is_empty() {
+            map.insert(key.to_owned(), val.to_owned());
+        }
+    }
+    map
+}
+
+fn load_env_file(path: &Path) -> Option<HashMap<String, String>> {
+    let contents = fs::read_to_string(path).ok()?;
+    Some(parse_env_file_contents(&contents))
+}
+
+/// Resolve credentials using explicit env lookup and an ordered candidate list of `.env` files.
+///
+/// Lookup precedence per key:
+/// 1. `env_lookup(key)` (process environment variable)
+/// 2. Each candidate `.env` file in order (explicit `credentials_path` ->
+///    `~/.config/emacs-speech/credentials.env` -> `~/.config/emacs-meeting/credentials.env`)
+pub fn resolve_credentials_with<F>(
+    env_lookup: F,
+    candidate_files: &[PathBuf],
+) -> ResolvedCredentials
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let mut loaded_maps: Vec<(PathBuf, HashMap<String, String>)> = Vec::new();
+    for path in candidate_files {
+        if let Some(map) = load_env_file(path) {
+            loaded_maps.push((path.clone(), map));
+        }
+    }
+
+    let matched_file = loaded_maps.first().map(|(p, _)| p.clone());
+
+    let lookup = |key: &str| -> Option<String> {
+        if let Some(v) = env_lookup(key) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+        for (_, map) in &loaded_maps {
+            if let Some(v) = map.get(key) {
+                let trimmed = v.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_owned());
+                }
+            }
+        }
+        None
+    };
+
+    let asr_api_key = lookup("CTAIGW_API_KEY");
+    let asr_base_url = lookup("CTAIGW_BASE_URL").unwrap_or_else(|| DEFAULT_ASR_BASE_URL.to_owned());
+    let correction_api_key = lookup("CORRECTION_API_KEY").or_else(|| asr_api_key.clone());
+    let correction_api_base =
+        lookup("CORRECTION_API_BASE").unwrap_or_else(|| asr_base_url.clone());
+
+    ResolvedCredentials {
+        asr_api_key,
+        asr_base_url,
+        correction_api_key,
+        correction_api_base,
+        matched_file,
+    }
+}
+
+/// Resolve credentials via the unified read-only chain:
+/// 1. Process environment variables (`CTAIGW_API_KEY`, `CTAIGW_BASE_URL`, `CORRECTION_API_KEY`, `CORRECTION_API_BASE`)
+/// 2. `explicit_path` (from `start_session.credentials_path`) or `EMACS_SPEECH_CREDENTIALS_PATH`
+/// 3. `${XDG_CONFIG_HOME:-$HOME/.config}/emacs-speech/credentials.env`
+/// 4. Read-only compatibility fallback `${XDG_CONFIG_HOME:-$HOME/.config}/emacs-meeting/credentials.env`
+pub fn resolve_credentials(explicit_path: Option<&Path>) -> ResolvedCredentials {
+    let mut candidates = Vec::new();
+    if let Some(p) = explicit_path
+        && !p.as_os_str().is_empty()
+    {
+        candidates.push(expand_tilde(p));
+    } else if let Some(env_p) =
+        std::env::var_os(EMACS_SPEECH_CREDENTIALS_PATH_ENV).filter(|v| !v.is_empty())
+    {
+        candidates.push(expand_tilde(&PathBuf::from(env_p)));
+    }
+    if let Some(primary) = primary_credentials_path()
+        && !candidates.contains(&primary)
+    {
+        candidates.push(primary);
+    }
+    if let Some(fallback) = fallback_credentials_path()
+        && !candidates.contains(&fallback)
+    {
+        candidates.push(fallback);
+    }
+    resolve_credentials_with(|k| std::env::var(k).ok(), &candidates)
+}
+
+/// Check whether `dir` directly contains all three required non-empty Paraformer INT8 files.
+pub fn has_paraformer_files(dir: &Path) -> bool {
+    [
+        PARAFORMER_FILE_ENCODER,
+        PARAFORMER_FILE_DECODER,
+        PARAFORMER_FILE_TOKENS,
+    ]
+    .iter()
+    .all(|name| is_non_empty_file(&dir.join(name)))
+}
+
+#[inline]
+fn is_non_empty_file(path: &Path) -> bool {
+    fs::metadata(path)
+        .map(|m| m.is_file() && m.len() > 0)
+        .unwrap_or(false)
+}
+
+fn find_paraformer_in_root(root: &Path) -> Option<PathBuf> {
+    let nested = root.join(PARAFORMER_MODEL_SUBDIR);
+    if has_paraformer_files(&nested) {
+        return Some(nested);
+    }
+    if has_paraformer_files(root) {
+        return Some(root.to_path_buf());
+    }
+    None
+}
+
+/// Resolved external model asset paths with independent per-asset fallback across search roots.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ModelAssetPaths {
+    pub silero_vad: Option<PathBuf>,
+    pub gtcrn: Option<PathBuf>,
+    pub paraformer_dir: Option<PathBuf>,
+    pub searched_dirs: Vec<PathBuf>,
+}
+
+impl ModelAssetPaths {
+    /// Resolve all three model assets (`silero_vad_16k.onnx`, `gtcrn_simple.onnx`, and
+    /// `sherpa-onnx-streaming-paraformer-trilingual-zh-cantonese-en`) across the unified chain:
+    ///
+    /// 1. `explicit_models_dir` (from `start_session.models_dir` or `CoreEngineConfig`)
+    /// 2. `EMACS_SPEECH_MODELS_DIR`
+    /// 3. `$XDG_DATA_HOME/emacs-speech/models` -> `$HOME/.local/share/emacs-speech/models`
+    /// 4. `$HOME/Library/Application Support/EmacsVideoSubHelper/models`
+    /// 5. `$HOME/Library/Application Support/EmacsMeetingHelper/models`
+    /// 6. Helper Bundle Resources (`<exe_dir>/../Resources` and `.../Resources/models`)
+    pub fn resolve(explicit_models_dir: Option<&Path>, executable_path: Option<&Path>) -> Self {
+        let mut roots = Vec::new();
+        let mut push_unique = |p: PathBuf| {
+            if !p.as_os_str().is_empty() && !roots.contains(&p) {
+                roots.push(p);
+            }
+        };
+
+        if let Some(dir) = explicit_models_dir
+            && !dir.as_os_str().is_empty()
+        {
+            push_unique(expand_tilde(dir));
+        }
+        if let Some(env_dir) =
+            std::env::var_os(EMACS_SPEECH_MODELS_DIR_ENV).filter(|v| !v.is_empty())
+        {
+            push_unique(expand_tilde(&PathBuf::from(env_dir)));
+        }
+        if let Some(xdg) = primary_xdg_models_dir() {
+            push_unique(xdg);
+        }
+        if let Some(v2_legacy) = legacy_video_sub_models_dir() {
+            push_unique(v2_legacy);
+        }
+        if let Some(v1_legacy) = legacy_meeting_models_dir() {
+            push_unique(v1_legacy);
+        }
+
+        let resolved_exe = executable_path
+            .map(Path::to_path_buf)
+            .or_else(|| std::env::current_exe().ok());
+        let bundle_res = resolved_exe
+            .as_deref()
+            .and_then(bundle_resources_dir_from_exe);
+        if let Some(ref res) = bundle_res {
+            push_unique(res.join("models"));
+            push_unique(res.clone());
+        }
+
+        let gtcrn_env = std::env::var_os(ES_GTCRN_MODEL_PATH_ENV)
+            .or_else(|| std::env::var_os(EVS_GTCRN_MODEL_PATH_ENV));
+        let paraformer_env = std::env::var_os(ES_LOCAL_ASR_MODEL_DIR_ENV)
+            .or_else(|| std::env::var_os(EVS_LOCAL_ASR_MODEL_DIR_ENV))
+            .or_else(|| std::env::var_os(LOCAL_ASR_MODEL_DIR_ENV));
+
+        Self::resolve_from_roots(&roots, gtcrn_env.as_deref(), paraformer_env.as_deref())
+    }
+
+    /// Pure deterministic asset resolver operating over explicit search roots and optional
+    /// per-asset environment overrides (ideal for unit tests without mutating global env).
+    pub fn resolve_from_roots(
+        roots: &[PathBuf],
+        gtcrn_override: Option<&OsStr>,
+        paraformer_override: Option<&OsStr>,
+    ) -> Self {
+        // 1. Silero VAD ONNX
+        let silero_vad = roots.iter().find_map(|root| {
+            let candidate = if root.is_file()
+                && root.file_name().and_then(OsStr::to_str) == Some(SILERO_VAD_FILENAME)
+            {
+                root.clone()
+            } else {
+                root.join(SILERO_VAD_FILENAME)
+            };
+            is_non_empty_file(&candidate).then_some(candidate)
+        });
+
+        // 2. GTCRN ONNX (explicit non-empty override is authoritative so opt-out tests work)
+        let gtcrn = if let Some(val) = gtcrn_override
+            && !val.to_string_lossy().trim().is_empty()
+        {
+            let p = expand_tilde(&PathBuf::from(val));
+            is_non_empty_file(&p).then_some(p)
+        } else {
+            roots.iter().find_map(|root| {
+                let candidate = root.join(GTCRN_MODEL_FILENAME);
+                is_non_empty_file(&candidate).then_some(candidate)
+            })
+        };
+
+        // 3. Paraformer INT8 model dir (explicit non-empty override is authoritative)
+        let paraformer_dir = if let Some(val) = paraformer_override
+            && !val.to_string_lossy().trim().is_empty()
+        {
+            let p = expand_tilde(&PathBuf::from(val));
+            find_paraformer_in_root(&p)
+        } else {
+            roots.iter().find_map(|root| find_paraformer_in_root(root))
+        };
+
+        Self {
+            silero_vad,
+            gtcrn,
+            paraformer_dir,
+            searched_dirs: roots.to_vec(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let id = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "es-cred-test-{tag}-{}-{id}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn credentials_resolution_precedence_and_debug_redaction() {
+        let td = TempDir::new("prec");
+        let explicit = td.0.join("explicit.env");
+        let primary = td.0.join("primary.env");
+        let fallback = td.0.join("fallback.env");
+
+        fs::write(
+            &fallback,
+            "CTAIGW_API_KEY=fallback-key\nCTAIGW_BASE_URL=https://fallback.example\nCORRECTION_API_KEY=fb-corr\n",
+        )
+        .unwrap();
+        fs::write(&primary, "export CTAIGW_API_KEY=\"primary-key\"\n").unwrap();
+
+        // Explicit missing -> falls back to primary for API key and fallback for base URL & corr key.
+        let creds = resolve_credentials_with(
+            |_| None,
+            &[explicit.clone(), primary.clone(), fallback.clone()],
+        );
+        assert!(!creds.is_offline_local_only());
+        assert_eq!(creds.asr_api_key.as_deref(), Some("primary-key"));
+        assert_eq!(creds.asr_base_url, "https://fallback.example");
+        assert_eq!(creds.correction_api_key.as_deref(), Some("fb-corr"));
+        assert_eq!(creds.matched_file.as_deref(), Some(primary.as_path()));
+
+        // Env overrides everything.
+        let creds_env = resolve_credentials_with(
+            |k| match k {
+                "CTAIGW_API_KEY" => Some("env-secret-123".to_owned()),
+                _ => None,
+            },
+            &[primary.clone(), fallback.clone()],
+        );
+        assert_eq!(creds_env.asr_api_key.as_deref(), Some("env-secret-123"));
+
+        // Debug output MUST redact secret values.
+        let dbg = format!("{creds_env:?}");
+        assert!(dbg.contains("<redacted>"));
+        assert!(!dbg.contains("env-secret-123"));
+        assert!(!dbg.contains("fb-corr"));
+    }
+
+    #[test]
+    fn missing_credentials_gracefully_degrades_to_offline_local_only() {
+        let td = TempDir::new("missing");
+        let nonexistent = td.0.join("does-not-exist.env");
+        let creds = resolve_credentials_with(|_| None, &[nonexistent]);
+        assert!(creds.is_offline_local_only());
+        assert!(creds.asr_api_key.is_none());
+        assert!(creds.correction_api_key.is_none());
+        assert_eq!(creds.asr_base_url, DEFAULT_ASR_BASE_URL);
+        assert_eq!(creds.correction_api_base, DEFAULT_CORRECTION_API_BASE);
+    }
+
+    #[test]
+    fn model_assets_resolve_independently_across_fallback_roots() {
+        let td = TempDir::new("assets");
+        let r1 = td.0.join("r1");
+        let r2 = td.0.join("r2");
+        let r3 = td.0.join("r3");
+        fs::create_dir_all(&r1).unwrap();
+        fs::create_dir_all(&r2).unwrap();
+        fs::create_dir_all(r3.join(PARAFORMER_MODEL_SUBDIR)).unwrap();
+
+        fs::write(r1.join(SILERO_VAD_FILENAME), b"vad").unwrap();
+        fs::write(r2.join(GTCRN_MODEL_FILENAME), b"gtcrn").unwrap();
+        let pf = r3.join(PARAFORMER_MODEL_SUBDIR);
+        fs::write(pf.join(PARAFORMER_FILE_ENCODER), b"enc").unwrap();
+        fs::write(pf.join(PARAFORMER_FILE_DECODER), b"dec").unwrap();
+        fs::write(pf.join(PARAFORMER_FILE_TOKENS), b"tok").unwrap();
+
+        let assets = ModelAssetPaths::resolve_from_roots(&[r1.clone(), r2.clone(), r3.clone()], None, None);
+        assert_eq!(assets.silero_vad, Some(r1.join(SILERO_VAD_FILENAME)));
+        assert_eq!(assets.gtcrn, Some(r2.join(GTCRN_MODEL_FILENAME)));
+        assert_eq!(assets.paraformer_dir, Some(pf));
+
+        // Explicit non-existent GTCRN override deterministically disables GTCRN.
+        let missing_override = td.0.join("no-gtcrn.onnx");
+        let assets_no_gtcrn = ModelAssetPaths::resolve_from_roots(
+            &[r1, r2, r3],
+            Some(missing_override.as_os_str()),
+            None,
+        );
+        assert!(assets_no_gtcrn.gtcrn.is_none());
+    }
+}

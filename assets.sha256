@@ -1,0 +1,30 @@
+# Emacs Speech External Assets & Release SHA-256 Manifest
+#
+# Format (whitespace-separated, '#' lines are comments):
+#   <sha256>  <asset_id>  <rel_path>  <primary_url>  <fallback_url>
+#
+# Notes:
+# - All model & sherpa-onnx hashes below were verified via `shasum -a 256` against
+#   real local model files / upstream releases.
+# - `silero_vad` is pinned to the immutable `assets-v1` release tag so Helper SemVer
+#   upgrades never break model downloads.
+# - `helper_release_v0.1.0` records the verified 64-hex SHA-256 digest from
+#   `dist.noindex/emacs-speech-helper-v0.1.0-arm64-macos.tar.gz.sha256`.
+
+# --- Shared Silero VAD 16 kHz ONNX (1,250,932 B) ---
+59892301a48e373121ff29ef512598b4e5ff7ebba1a461e05d490fb3c21b354b  silero_vad  silero_vad_16k.onnx  https://github.com/Dragonshock/emacs-speech/releases/download/assets-v1/silero_vad_16k.onnx  -
+
+# --- Voice Mode GTCRN Speech Enhancement Sidechain ONNX (535,638 B) ---
+e77603ac0c23dac3227dd2d7135b3a585cbee2679048aecfa886657d3ae1b534  gtcrn  gtcrn_simple.onnx  https://github.com/k2-fsa/sherpa-onnx/releases/download/speech-enhancement-models/gtcrn_simple.onnx  -
+
+# --- Shared Streaming Paraformer Trilingual INT8 (zh / yue / en, ~227.5 MiB) ---
+6047a644b41b236d9d8e89e3b94ef39d1b7037daab028131b722ca52e10b0357  paraformer_encoder  sherpa-onnx-streaming-paraformer-trilingual-zh-cantonese-en/encoder.int8.onnx  https://huggingface.co/csukuangfj/sherpa-onnx-streaming-paraformer-trilingual-zh-cantonese-en/resolve/main/encoder.int8.onnx  https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-paraformer-trilingual-zh-cantonese-en.tar.bz2
+545427acf508452b7d89969be082c8128c681e3432ff43aef09f6159f4b61a7e  paraformer_decoder  sherpa-onnx-streaming-paraformer-trilingual-zh-cantonese-en/decoder.int8.onnx  https://huggingface.co/csukuangfj/sherpa-onnx-streaming-paraformer-trilingual-zh-cantonese-en/resolve/main/decoder.int8.onnx  https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-paraformer-trilingual-zh-cantonese-en.tar.bz2
+45b31504211675dd52aa88f998a6f6161703a2834e86760c1cda645a22538085  paraformer_tokens  sherpa-onnx-streaming-paraformer-trilingual-zh-cantonese-en/tokens.txt  https://huggingface.co/csukuangfj/sherpa-onnx-streaming-paraformer-trilingual-zh-cantonese-en/resolve/main/tokens.txt  https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-paraformer-trilingual-zh-cantonese-en.tar.bz2
+
+# --- Local Source Build Only: sherpa-onnx v2.0.3 macOS arm64 Static Libraries & C API Header ---
+02d0059b66a8fcd20d711962943b37b59b499536077e6c3a42bb64c3d750455f  sherpa_archive  vendor/sherpa-onnx/sherpa-onnx-v2.0.3-osx-arm64-static-no-tts-lib.tar.bz2  https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.3/sherpa-onnx-v2.0.3-osx-arm64-static-no-tts-lib.tar.bz2  -
+1f738de63a206328253ff471edda96b011fa1bd6f2a028f82967a7761abc2edd  sherpa_header  vendor/sherpa-onnx/include/sherpa-onnx/c-api/c-api.h  https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/v2.0.3/sherpa-onnx/c-api/c-api.h  -
+
+# --- GitHub Release Prebuilt Helper Archive (v0.1.0 arm64 macOS) ---
+a78d0b24f74808f0468e5d7a99aaeb477c57368f15bf6db3cd686335b9ae6a11  helper_release_v0.1.0  emacs-speech-helper-v0.1.0-arm64-macos.tar.gz  https://github.com/Dragonshock/emacs-speech/releases/download/v0.1.0/emacs-speech-helper-v0.1.0-arm64-macos.tar.gz  -

@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# Git pre-push privacy & clean-repo gate for emacs-speech.
+#
+# Install (once per clone):
+#   ln -sf ../../scripts/pre-push .git/hooks/pre-push
+#
+# Blocks pushes containing:
+#   1. Absolute home directory paths (personal usernames)
+#   2. Real e-mail addresses (allowing obvious placeholders)
+#   3. Hardcoded API keys / secrets / tokens
+#   4. Tracked binaries, bundles, models, credentials, or oversized files (> 512 KB)
+
+set -euo pipefail
+
+ZERO_SHA="0000000000000000000000000000000000000000"
+MAX_BLOB_BYTES=524288
+FAILED=0
+TMPFILE="$(mktemp "${TMPDIR:-/tmp}/es-pre-push.XXXXXX")"
+trap 'rm -f "${TMPFILE}"' EXIT INT TERM
+
+# Run `git grep` on a commit tree and write matches to $TMPFILE.
+# Exit 0 = matches found, 1 = no matches, >=2 = git error (fail closed).
+grep_tree() {
+    local flags="$1"
+    local pattern="$2"
+    local rev="$3"
+    shift 3
+    local rc=0
+    if [[ -n "${flags}" ]]; then
+        git grep -n -I -E "${flags}" "${pattern}" "${rev}" -- "$@" >"${TMPFILE}" || rc=$?
+    else
+        git grep -n -I -E "${pattern}" "${rev}" -- "$@" >"${TMPFILE}" || rc=$?
+    fi
+    if [[ "${rc}" -gt 1 ]]; then
+        printf '%s\n' "pre-push: git grep failed (exit ${rc}) on commit ${rev}" >&2
+        exit "${rc}"
+    fi
+}
+
+check_commit() {
+    local rev="$1"
+    local hits=""
+
+    # 1. Absolute home paths (character classes prevent this script from self-matching).
+    grep_tree "" '/[U]sers/[A-Za-z0-9._-]+|/[h]ome/[A-Za-z0-9._-]+' "${rev}"
+    hits="$(grep -v -E '/([U]sers|[h]ome)/(example|username|yourname|user)(/|$)|/([U]sers|[h]ome)/[A-Za-z0-9._-]+/\.\.\.' \
+        "${TMPFILE}" || true)"
+    if [[ -n "${hits}" ]]; then
+        printf '%s\n' "pre-push: refusing to publish absolute home paths (${rev}):" "${hits}" "" >&2
+        FAILED=1
+    fi
+
+    # 2. Real e-mail addresses (allow obvious documentation placeholders).
+    grep_tree "" '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' "${rev}" \
+        ':!*.gpg' ':!*.png' ':!*.jpg' ':!*.icns'
+    hits="$(grep -v -E 'you@|@example\.(com|org)|user@|foo@|test@|@localhost|noreply@|git@|@2x\.png' \
+        "${TMPFILE}" || true)"
+    if [[ -n "${hits}" ]]; then
+        printf '%s\n' "pre-push: refusing to publish e-mail addresses (${rev}):" "${hits}" "" >&2
+        FAILED=1
+    fi
+
+    # 3. Hardcoded secrets / API keys / tokens.
+    grep_tree "-i" '(api[_-]?key|secret|password|passwd|token)[[:space:]]*[=:][[:space:]]*["'"'"']?[A-Za-z0-9+/_=-]{12,}|sk-[A-Za-z0-9_-]{20,}' "${rev}" \
+        ':!*.gpg' ':!Cargo.lock'
+    hits="$(grep -v -i -E '(placeholder|your-|example|dummy|redacted|PENDING_|NSObjectProtocol|activityToken|test-asr-key|super-secret|SUPER_SECRET_TOKEN|secret-do-not-print|primary-secret)' \
+        "${TMPFILE}" || true)"
+    if [[ -n "${hits}" ]]; then
+        printf '%s\n' "pre-push: refusing to publish possible secrets (${rev}):" "${hits}" "" >&2
+        FAILED=1
+    fi
+
+    # 4. Forbidden tracked artifacts (.app, .a, .dylib, .onnx, credentials.env).
+    local bad_files
+    bad_files="$(git ls-tree -r --name-only "${rev}" \
+        | grep -E '(^|/)(credentials\.env)$|\.app(/|$)|\.(a|dylib|onnx|elc|eln)$' || true)"
+    if [[ -n "${bad_files}" ]]; then
+        printf '%s\n' "pre-push: refusing to publish forbidden binary/model/credential files (${rev}):" "${bad_files}" "" >&2
+        FAILED=1
+    fi
+
+    # 5. Oversized files (> 512 KB) to preserve lightweight repository footprint.
+    local big_files
+    big_files="$(git ls-tree -r -l "${rev}" \
+        | awk -v limit="${MAX_BLOB_BYTES}" '$4 != "-" && ($4 + 0) > limit { print $4 " bytes  " $5 }' || true)"
+    if [[ -n "${big_files}" ]]; then
+        printf '%s\n' "pre-push: refusing to publish files exceeding ${MAX_BLOB_BYTES} bytes (${rev}):" "${big_files}" "" >&2
+        FAILED=1
+    fi
+}
+
+check_commits() {
+    local revs rev
+    revs="$(git rev-list "$@")"
+    for rev in ${revs}; do
+        check_commit "${rev}"
+    done
+}
+
+while read -r local_ref local_sha remote_ref remote_sha; do
+    if [[ "${local_sha}" == "${ZERO_SHA}" ]]; then
+        continue
+    fi
+    if [[ "${remote_sha}" == "${ZERO_SHA}" ]]; then
+        check_commits "${local_sha}" --not --remotes
+    else
+        check_commits "${remote_sha}..${local_sha}"
+    fi
+done
+
+if [[ "${FAILED}" -ne 0 ]]; then
+    printf '%s\n' \
+        "pre-push: push aborted. Fix the findings above before pushing." >&2
+    exit 1
+fi
+
+exit 0

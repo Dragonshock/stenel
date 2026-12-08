@@ -1,0 +1,32 @@
+# Rust & native build artifacts
+target/
+vendor/
+*.noindex/
+dist/
+
+# macOS bundles, native archives, dynamic libs & generated icons
+*.app
+*.app/
+*.a
+*.dylib
+*.iconset/
+bundle/AppIcon.icns
+
+# ONNX models & release archives
+*.onnx
+*.tar.gz
+*.tar.bz2
+
+# Emacs compiled bytecode / native-comp & Python cache
+*.elc
+*.eln
+__pycache__/
+*.pyc
+
+# Local secrets & runtime logs
+credentials.env
+.env
+*.log
+
+# macOS Finder metadata
+.DS_Store

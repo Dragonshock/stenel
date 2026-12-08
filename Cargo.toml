@@ -1,0 +1,38 @@
+[package]
+name = "emacs-speech-core"
+version = "0.1.0"
+edition = "2024"
+description = "Unified multi-mode Rust staticlib+rlib core engine for EmacsSpeechHelper (meeting v1 AEC3 + voice v2 Tap-Only/GTCRN, shared Silero VAD, shared Paraformer INT8 local ASR, cloud ASR, LLM corrector, short-path UDS IPC)"
+
+[lib]
+name = "emacs_speech_core"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+# Meeting D1: Pure-Rust WebRTC AudioProcessing (48 kHz 3-band QMF + HPF + AEC3 + residual echo detector)
+sonora = "0.3"
+# Hard real-time wait-free SPSC ring buffers for Core Audio IOProc callbacks
+rtrb = "0.4"
+# Real-time asynchronous / fixed-ratio FFT resampler (log feature disabled for zero-alloc DSP hot path)
+rubato = { version = "0.16", default-features = false, features = ["fft_resampler"] }
+
+# Pure-Rust ONNX inference runtime for shared Silero VAD 16 kHz (static binary, no external .dylib)
+tract-onnx = { version = "0.23", default-features = false }
+
+# Async runtime, cancellation, direct HTTP/1.1 HTTPS client (no http2, no system-proxy), JSON & Base64
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "signal"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "charset", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.23"
+
+# OS FFI (confstr _CS_DARWIN_USER_TEMP_DIR, flock, chmod, setsockopt) & error ergonomics
+libc = "0.2"
+thiserror = "2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
