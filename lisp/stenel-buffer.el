@@ -16,10 +16,12 @@
 ;;   left-edge advance, right-edge & interior `org-fold-region' resealing).
 ;; - `mic' mode (`:enable-context-snapshot t'): tracks latest 5 finalized
 ;;   context entries and pushes debounced `context_snapshot' after manual edits.
-;; - `audio' mode (`:max-live-segments 32', `:enable-drop t'): bounded FIFO
-;;   eviction of oldest `finalized' `seg-ov' (never evicting `conflict'),
-;;   watermark `drop=true' clean removal (preserving user-edited text), and
-;;   progressive two-step updates (`rev=101' -> `rev=102').
+;; - `audio' mode (`:max-live-segments 32'): bounded FIFO eviction of oldest
+;;   `finalized' `seg-ov' (never evicting `conflict').
+;; - Watermark `drop=true' clean removal (preserving user-edited text) for BOTH
+;;   modes (`:enable-drop t' by default), and progressive two-step updates
+;;   (`rev=101' -> `rev=102'); a pending `conflict' mounted by `stenel-merge'
+;;   survives a later `changed=false' revision untouched.
 ;; - Perform Path A clean writeback via `save-restriction'+`widen', paired
 ;;   `undo-boundary' + `with-undo-amalgamate' + `combine-change-calls' +
 ;;   C-level `replace-region-contents', and preview-overlay realignment.
@@ -72,7 +74,7 @@ released in FIFO order while keeping its text intact.
   last-finalized-seg-seq  ; integer: monotonic max finalized seg_seq (starts at 0)
   segments                ; hash-table (:test 'equal): pending segments (will_correct=t)
   enable-context-snapshot ; boolean: t for mic, nil for audio
-  enable-drop             ; boolean: t for audio, nil for mic
+  enable-drop             ; boolean: watermark `drop=true' support (t for both modes)
   max-live-segments       ; integer or nil: FIFO cap for finalized segments
   seg-order               ; cons (HEAD . TAIL): FIFO queue of finalized segment IDs
   seg-order-len           ; integer: current node count of `seg-order' for bounded compaction
@@ -505,7 +507,7 @@ from `special-mode'.  ARGS is a plist supporting:
   `:target-buffer'           buffer to lock (defaults to `current-buffer')
   `:target-pos'              initial insertion position (defaults to `point')
   `:enable-context-snapshot' toggle context snapshot tracking (`mic')
-  `:enable-drop'             toggle watermark drop support (`audio')
+  `:enable-drop'             toggle watermark `drop=true' support (default t)
   `:max-live-segments'       FIFO cap on finalized overlays (32 for `audio')
   `:on-status-change'        callback () invoked when status/anchor changes
   `:on-context-snapshot'     callback (entries-vec) for `mic' context sync
@@ -518,7 +520,7 @@ from `special-mode'.  ARGS is a plist supporting:
                        (eq mode 'mic)))
          (enable-drop (if (plist-member args :enable-drop)
                           (plist-get args :enable-drop)
-                        (eq mode 'audio)))
+                        t))
          (max-live (if (plist-member args :max-live-segments)
                        (plist-get args :max-live-segments)
                      (when (eq mode 'audio)
@@ -862,20 +864,34 @@ delegated to `stenel-merge' (Path B)."
                           (remhash seg-id segments)
                           (stenel-buffer--prune-seg-order session))
                         (when deleted-ok
+                          (when enable-ctx
+                            (stenel-buffer--detach-history-overlay session seg-id "")
+                            (stenel-buffer--send-context-snapshot session))
                           (stenel-buffer--notify-status session)
                           (stenel-buffer--maybe-redisplay-unfocused buf nil)))
                     ;; User manually edited this segment: respect user text, never force delete.
                     (when (overlay-buffer ov)
                       (delete-overlay ov))
+                    (when enable-ctx
+                      (stenel-buffer--detach-history-overlay
+                       session seg-id (string-trim current-text)))
                     (remhash seg-id segments)
                     (stenel-buffer--prune-seg-order session)
                     (message "stenel: 段落 %s 已被手动修改，保留您的正文（已跳过自动清除）"
                              seg-id))))
-               ;; Unchanged or blocked by guardrails: keep `seg-ov' if expecting `rev=102',
+               ;; Unchanged or blocked by guardrails: keep `seg-ov' if expecting `rev=102';
+               ;; an already-mounted `stenel-merge' conflict MUST survive untouched
+               ;; (only the revision advances) so the user can still accept/reject;
                ;; otherwise release segment overlay immediately.
                ((not changed-p)
-                (if expect-next-rev-p
-                    (setf (stenel--segment-revision record) rev)
+                (cond
+                 (expect-next-rev-p
+                  (setf (stenel--segment-revision record) rev))
+                 (was-conflict
+                  ;; Pending conflict hunks stay alive; the merge resolution
+                  ;; callback removes SEG-ID from `segments' when resolved.
+                  (setf (stenel--segment-revision record) rev))
+                 (t
                   (let ((live-txt
                          (when enable-ctx
                            (with-current-buffer buf
@@ -884,14 +900,12 @@ delegated to `stenel-merge' (Path B)."
                                (string-trim
                                 (buffer-substring-no-properties
                                  (overlay-start ov) (overlay-end ov))))))))
-                    (when was-conflict
-                      (stenel-merge-cleanup-segment buf seg-id))
                     (when (overlay-buffer ov)
                       (delete-overlay ov))
                     (when enable-ctx
                       (stenel-buffer--detach-history-overlay session seg-id live-txt))
                     (remhash seg-id segments)
-                    (stenel-buffer--prune-seg-order session))))
+                    (stenel-buffer--prune-seg-order session)))))
                (t
                 (let* ((snapshot-text (stenel--segment-snapshot-text record))
                        (current-text

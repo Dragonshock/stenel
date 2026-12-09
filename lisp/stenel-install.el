@@ -25,12 +25,12 @@
   :group 'multimedia
   :prefix "stenel-")
 
-(defconst stenel-helper-version "0.1.0"
+(defconst stenel-helper-version "0.2.0"
   "Expected SemVer of `StenelHelper.app' matching repository `VERSION'.")
 
 (defconst stenel-helper-release-sha256
-  "e75a18b6996dd0a2ef94747f9dc58cc6a926ab647a4ee56bd2244d8095bdeadc"
-  "Expected SHA-256 hex digest of the v0.1.0 arm64 macOS Helper tarball.")
+  "e06e9d66c86145a95cf591f6a4d03f0b5a588f06b7da987c3d01763e19e8d95d"
+  "Expected SHA-256 hex digest of the v0.2.0 arm64 macOS Helper tarball.")
 
 (defcustom stenel-helper-app nil
   "Path to `StenelHelper.app', or nil to use the hidden default directory.
@@ -206,8 +206,18 @@ When REQUIRE-HELPER-SOURCE is non-nil, requires `helper/Cargo.toml' to exist."
     (or (file-exists-p (expand-file-name "silero_vad_16k.onnx" mdir))
         (file-exists-p (expand-file-name "Contents/Resources/silero_vad_16k.onnx" app)))))
 
+(defun stenel-install--smart-turn-model-present-p (&optional app-path models-dir)
+  "Return non-nil if `smart-turn-v3.2-cpu.onnx' is present in MODELS-DIR
+or APP-PATH."
+  (let ((mdir (or models-dir (stenel-models-dir-path)))
+        (app (or app-path (stenel-helper-app-path))))
+    (or (file-exists-p (expand-file-name "smart-turn-v3.2-cpu.onnx" mdir))
+        (file-exists-p (expand-file-name "Contents/Resources/smart-turn-v3.2-cpu.onnx" app)))))
+
 (defun stenel-install-ready-p ()
-  "Return non-nil if Helper `.app' matches expected version and VAD exists.
+  "Return non-nil if Helper `.app' matches expected version and models exist.
+Requires `silero_vad_16k.onnx' (VAD) and `smart-turn-v3.2-cpu.onnx' (semantic
+end-of-turn) in addition to the Helper executable and `VERSION' file.
 Performs only local `file-exists-p' and small `VERSION' text read (< 0.1 ms,
 zero subprocesses, zero network)."
   (let* ((app (stenel-helper-app-path))
@@ -216,7 +226,8 @@ zero subprocesses, zero network)."
          (installed-ver (stenel-install--read-version-file app-dir)))
     (and (file-exists-p exe)
          (equal installed-ver stenel-helper-version)
-         (stenel-install--vad-model-present-p app))))
+         (stenel-install--vad-model-present-p app)
+         (stenel-install--smart-turn-model-present-p app))))
 
 (defun stenel-install-running-p ()
   "Return non-nil if an async install or source build process is currently active."
@@ -414,6 +425,7 @@ Never reads secret contents of `credentials.env'."
          (installed-ver (stenel-install--read-version-file app-dir))
          (models-dir (stenel-models-dir-path))
          (vad-path (expand-file-name "silero_vad_16k.onnx" models-dir))
+         (smart-turn-path (expand-file-name "smart-turn-v3.2-cpu.onnx" models-dir))
          (gtcrn-path (expand-file-name "gtcrn_simple.onnx" models-dir))
          (pf-dir (expand-file-name
                   "sherpa-onnx-streaming-paraformer-trilingual-zh-cantonese-en"
@@ -436,6 +448,7 @@ Never reads secret contents of `credentials.env'."
           :version-match (equal installed-ver stenel-helper-version)
           :models-dir models-dir
           :vad-exists (file-exists-p vad-path)
+          :smart-turn-exists (file-exists-p smart-turn-path)
           :gtcrn-exists (file-exists-p gtcrn-path)
           :paraformer-exists pf-ok
           :credentials-path cred-path
@@ -484,6 +497,10 @@ Never reads secret contents of `credentials.env'."
      (format "  Models dir       : %s\n" models-dir)
      (format "  silero_vad_16k   : %s\n"
              (if (plist-get info :vad-exists) "OK" "MISSING"))
+     (format "  smart-turn-v3.2  : %s\n"
+             (if (plist-get info :smart-turn-exists)
+                 "OK"
+               "MISSING (mic VAD will fall back to fixed hangover)"))
      (format "  gtcrn_simple     : %s\n"
              (if (plist-get info :gtcrn-exists) "OK" "MISSING (audio will degrade to raw PCM VAD)"))
      (format "  Paraformer INT8  : %s\n\n"

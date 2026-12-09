@@ -735,14 +735,14 @@ impl VadEngine {
                     Err(err) => (
                         None,
                         Some(format!(
-                            "GTCRN 侧链初始化失败（{err}），已降级为纯下混直通 Silero VAD（可运行 helper/scripts/download-models.sh 修复）"
+                            "GTCRN 侧链初始化失败（{err}），已降级为纯下混直通 Silero VAD（可运行 M-x stenel-install 或 scripts/install.sh --models-only 修复）"
                         )),
                     ),
                 },
                 None => (
                     None,
                     Some(
-                        "未检测到 GTCRN 侧链模型 gtcrn_simple.onnx，已降级为纯下混直通 Silero VAD（可运行 helper/scripts/download-models.sh 下载增强抗 BGM 切分）"
+                        "未检测到 GTCRN 侧链模型 gtcrn_simple.onnx，已降级为纯下混直通 Silero VAD（可运行 M-x stenel-install 或 scripts/install.sh --models-only 下载增强抗 BGM 切分）"
                             .to_owned(),
                     ),
                 ),

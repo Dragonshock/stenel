@@ -87,6 +87,7 @@
         stenel--skip-install-check nil
         stenel--current-target nil
         stenel--last-mode nil
+        stenel--asr-paused nil
         stenel-buffer--max-live-segments 32
         stenel-mic-correction-model nil
         stenel-audio-correction-model "deepseek-v4.1-flash-1017"
@@ -371,7 +372,7 @@
             (make-directory (expand-file-name "scripts" repo-dir) t)
             (make-directory (expand-file-name "helper" repo-dir) t)
             (make-directory build-dir t)
-            (with-temp-file (expand-file-name "VERSION" repo-dir) (insert "0.1.0\n"))
+            (with-temp-file (expand-file-name "VERSION" repo-dir) (insert "0.2.0\n"))
             (with-temp-file (expand-file-name "helper/Cargo.toml" repo-dir)
               (insert "[package]\n"))
             (with-temp-file repo-el (insert ";; dummy\n"))
@@ -415,6 +416,7 @@
                               stenel-helper-version)
                       "mkdir -p \"$STENEL_MODELS_DIR\"\n"
                       "touch \"$STENEL_MODELS_DIR/silero_vad_16k.onnx\"\n"
+                      "touch \"$STENEL_MODELS_DIR/smart-turn-v3.2-cpu.onnx\"\n"
                       "echo 'INSTALL_DUMMY_OK'\n"))
             (set-file-modes inst-sh #o755))
 
@@ -451,10 +453,28 @@
               (should (plist-get info :helper-exists))
               (should (plist-get info :version-match))
               (should (plist-get info :vad-exists))
+              (should (plist-get info :smart-turn-exists))
               (should (plist-get info :credentials-readable))
               (should (string-match-p "MATCH" text))
               (should (string-match-p "READABLE" text))
-              (should-not (string-match-p "SUPER_SECRET_TOKEN_12345" text)))))
+              (should (string-match-p "smart-turn-v3\\.2" text))
+              (should-not (string-match-p
+                           "MISSING (mic VAD will fall back to fixed hangover)" text))
+              (should-not (string-match-p "SUPER_SECRET_TOKEN_12345" text))))
+
+          ;; Removing the Smart Turn model must invalidate readiness (doctor MISSING).
+          (let ((smart-turn (expand-file-name "smart-turn-v3.2-cpu.onnx" fake-models)))
+            (should (file-exists-p smart-turn))
+            (should (stenel-install-ready-p))
+            (delete-file smart-turn)
+            (should-not (stenel-install-ready-p))
+            (cl-letf (((symbol-function 'stenel-package-root)
+                       (lambda (&optional _req) fake-repo)))
+              (let* ((info (stenel-doctor--collect-local-summary))
+                     (text (stenel-doctor--format-static-section info)))
+                (should-not (plist-get info :smart-turn-exists))
+                (should (string-match-p
+                         "MISSING (mic VAD will fall back to fixed hangover)" text))))))
       (when (get-buffer stenel-install--buffer-name)
         (kill-buffer stenel-install--buffer-name))
       (delete-directory tmp t))))
@@ -674,7 +694,8 @@
 
 (ert-deftest stenel-test-mode-line-badge-matrix ()
   "Verify every documented mode-line badge (idle/install/conn/pick/start/drain/rec)."
-  (let ((stenel--session nil))
+  (let ((stenel--session nil)
+        (stenel--asr-paused nil))
     (setq stenel--state 'idle)
     (should (equal (stenel--mode-line-string) ""))
 
@@ -708,8 +729,13 @@
     (should (equal (stenel--mode-line-string) " [MIC·TAP?]"))
     (setq stenel--offline-local-only t)
     (should (equal (stenel--mode-line-string) " [MIC·OFFLINE·TAP?]"))
+    ;; Cloud ASR 全局熔断（`asr_paused'）-> `ASR-OFF' 徽标（可叠加 `TAP?'）。
     (setq stenel--offline-local-only nil
-          stenel--tcc-tap "active"
+          stenel--asr-paused t)
+    (should (equal (stenel--mode-line-string) " [MIC·ASR-OFF·TAP?]"))
+    (setq stenel--tcc-tap "active")
+    (should (equal (stenel--mode-line-string) " [MIC·ASR-OFF]"))
+    (setq stenel--asr-paused nil
           stenel-mic-correction-model nil)
     (should (equal (stenel--mode-line-string) " [MIC·AEC·CORR-OFF]"))
     (cl-letf (((symbol-function 'stenel-buffer-anchor-folded-p) (lambda (_s) t))
@@ -731,6 +757,13 @@
     (setq stenel--offline-local-only t)
     (should (equal (stenel--mode-line-string) " [AUDIO·OFFLINE·WAIT]"))
     (setq stenel--offline-local-only nil
+          stenel--asr-paused t
+          stenel--tap-state "active")
+    (should (equal (stenel--mode-line-string) " [AUDIO·ASR-OFF]"))
+    (setq stenel--offline-local-only t)
+    (should (equal (stenel--mode-line-string) " [AUDIO·OFFLINE]"))
+    (setq stenel--offline-local-only nil
+          stenel--asr-paused nil
           stenel--tap-state nil
           stenel-audio-correction-model nil)
     (should (equal (stenel--mode-line-string) " [AUDIO·CORR-OFF]"))
@@ -1038,7 +1071,7 @@
              "else:\n"
              "    hello = recv_msg()\n"
              "    send_msg({'type': 'hello_ack', 'req_id': hello['req_id'], 'protocol_version': 1,\n"
-             "              'helper_version': '0.1.0', 'executable_path': exe_path,\n"
+             "              'helper_version': '0.2.0', 'executable_path': exe_path,\n"
              "              'pid': os.getpid(), 'state': 'idle', 'active_mode': None})\n"
              "    req = recv_msg()\n"
              "    if req and req.get('type') == 'list_audio_processes':\n"
@@ -1071,7 +1104,7 @@
                               :noquery t)))))
             (stenel-ipc-connect
              fake-app
-             "0.1.0"
+             "0.2.0"
              (lambda () (cl-incf connected-count))
              (lambda (msg) (push msg received-events))
              (lambda (reason) (push reason disconnect-reasons))
@@ -1081,7 +1114,7 @@
             (should (stenel-test--wait-until (lambda () (= connected-count 1)) 5.0))
             (should (= relaunch-count 1))
             (should (null disconnect-reasons))
-            (should (equal stenel-ipc--helper-version "0.1.0"))
+            (should (equal stenel-ipc--helper-version "0.2.0"))
 
             ;; `list_audio_processes' RPC + split multi-byte UTF-8 frame.
             (stenel-ipc-list-audio-processes
@@ -1149,7 +1182,7 @@
              "    conn.sendall((json.dumps(obj, ensure_ascii=False) + '\\n').encode('utf-8'))\n"
              "hello = recv_msg()\n"
              "send_msg({'type': 'hello_ack', 'req_id': hello['req_id'], 'protocol_version': 1,\n"
-             "          'helper_version': '0.1.0', 'executable_path': exe_path,\n"
+             "          'helper_version': '0.2.0', 'executable_path': exe_path,\n"
              "          'pid': os.getpid(), 'state': 'idle', 'active_mode': None})\n"
              "while True:\n"
              "    msg = recv_msg()\n"
@@ -1279,6 +1312,276 @@ and verify ADV-01 in-flight EOF triggers a 1x transparent reconnect."
           (should-not disconnect-called)
           (should stenel-ipc--eof-retry-done-p))
       (stenel-test--reset-all))))
+
+;;; 8. `mic' Two-Step Writeback (`rev=101' -> `rev=102'), `asr_paused' & Conflict
+
+(ert-deftest stenel-test-mic-two-step-rev101-to-rev102-writeback ()
+  "Verify `mic' two-step writeback: `rev=101' keeps `seg-ov', `rev=102' releases it."
+  ;; (a) A configured `mic' correction model enables the two-step path.
+  (stenel-test--with-writable-buffer " *st-mic-2step*" "会议\n"
+    (goto-char (point-max))
+    (let ((stenel-mic-correction-model "corr-model")
+          (stenel--state 'recording)
+          (stenel--active-mode 'mic)
+          (stenel--offline-local-only nil))
+      (let ((sess (stenel-buffer-create-session "st-mic-2step" :mode 'mic)))
+        (setq stenel--session sess
+              stenel--session-id "st-mic-2step"
+              stenel--corrector-state "ready")
+        ;; Cloud/local ASR draft lands (`rev=100').
+        (stenel-core--handle-event
+         (list :type "utterance_final" :segment_id "seg-000001"
+               :revision 100 :text "云端草稿" :will_correct t))
+        (should (equal (buffer-string) "会议\n云端草稿\n"))
+        (should (gethash "seg-000001" (stenel--session-segments sess)))
+        ;; `rev=101': cloud ASR refinement MUST keep `seg-ov' alive for `rev=102'.
+        (stenel-core--handle-event
+         (list :type "correction" :segment_id "seg-000001" :revision 101
+               :base_text "云端草稿" :corrected_text "云端精修" :changed t))
+        (should (equal (buffer-string) "会议\n云端精修\n"))
+        (let ((rec (gethash "seg-000001" (stenel--session-segments sess))))
+          (should rec)
+          (should (= (stenel--segment-revision rec) 101))
+          (should (overlay-buffer (stenel--segment-overlay rec)))
+          (should (equal (buffer-substring-no-properties
+                          (overlay-start (stenel--segment-overlay rec))
+                          (overlay-end (stenel--segment-overlay rec)))
+                         "云端精修")))
+        ;; `rev=102': cross-sentence LLM batch refinement releases `seg-ov'.
+        (stenel-core--handle-event
+         (list :type "correction" :segment_id "seg-000001" :revision 102
+               :base_text "云端精修" :corrected_text "云端精修。" :changed t))
+        (should (equal (buffer-string) "会议\n云端精修。\n"))
+        (should-not (gethash "seg-000001" (stenel--session-segments sess)))
+        (should (= (stenel-buffer-live-seg-overlay-count sess) 0))
+        (stenel-buffer-destroy-session sess))))
+  ;; (b) Without a `mic' correction model, `rev=101' releases immediately.
+  (stenel-test--with-writable-buffer " *st-mic-1step*" "会议\n"
+    (goto-char (point-max))
+    (let ((stenel-mic-correction-model nil)
+          (stenel--state 'recording)
+          (stenel--active-mode 'mic)
+          (stenel--offline-local-only nil))
+      (let ((sess (stenel-buffer-create-session "st-mic-1step" :mode 'mic)))
+        (setq stenel--session sess
+              stenel--session-id "st-mic-1step")
+        (stenel-core--handle-event
+         (list :type "utterance_final" :segment_id "seg-000001"
+               :revision 100 :text "单步草稿" :will_correct t))
+        (stenel-core--handle-event
+         (list :type "correction" :segment_id "seg-000001" :revision 101
+               :base_text "单步草稿" :corrected_text "单步精修。" :changed t))
+        (should (equal (buffer-string) "会议\n单步精修。\n"))
+        (should-not (gethash "seg-000001" (stenel--session-segments sess)))
+        (stenel-buffer-destroy-session sess)))))
+
+(ert-deftest stenel-test-mic-drop-true-removes-filler-preserves-edits ()
+  "Verify `drop=true' works in `mic' mode: filler removed, user text preserved."
+  (stenel-test--with-writable-buffer " *st-mic-drop*" ""
+    (let ((stenel-mic-correction-model "corr-model")
+          (stenel--state 'recording)
+          (stenel--active-mode 'mic)
+          (stenel--offline-local-only nil))
+      (let ((sess (stenel-buffer-create-session "st-mic-drop" :mode 'mic)))
+        (setq stenel--session sess
+              stenel--session-id "st-mic-drop")
+        ;; `drop' support is ON by default for `mic' too.
+        (should (stenel--session-enable-drop sess))
+        (stenel-core--handle-event
+         (list :type "utterance_final" :segment_id "seg-000001"
+               :revision 100 :text "请订阅点赞关注" :will_correct t))
+        (stenel-core--handle-event
+         (list :type "utterance_final" :segment_id "seg-000002"
+               :revision 100 :text "保留的下一句" :will_correct t))
+        (should (equal (buffer-string) "请订阅点赞关注\n保留的下一句\n"))
+        ;; User manually rewrites the second line.
+        (goto-char (point-min))
+        (search-forward "保留的下一句")
+        (replace-match "我手改的正文")
+        (should (equal (buffer-string) "请订阅点赞关注\n我手改的正文\n"))
+        ;; Pure-filler / hard-cut overlap `drop=true' deletes the whole line cleanly.
+        (stenel-core--handle-event
+         (list :type "correction" :segment_id "seg-000001" :revision 101
+               :base_text "请订阅点赞关注" :corrected_text "" :changed t
+               :drop t))
+        (should (equal (buffer-string) "我手改的正文\n"))
+        (should-not (gethash "seg-000001" (stenel--session-segments sess)))
+        ;; A user-edited segment is NEVER force-deleted by `drop=true'.
+        (stenel-core--handle-event
+         (list :type "correction" :segment_id "seg-000002" :revision 101
+               :base_text "保留的下一句" :corrected_text "" :changed t
+               :drop t))
+        (should (equal (buffer-string) "我手改的正文\n"))
+        (should-not (gethash "seg-000002" (stenel--session-segments sess)))
+        (stenel-buffer-destroy-session sess)))))
+
+(ert-deftest stenel-test-asr-paused-badge-and-session-reset ()
+  "Verify `asr_paused' surfaces `ASR-OFF' badges and resets on session boundaries."
+  (let ((stenel--session nil)
+        (stenel--session-id "st-mic-asr")
+        (stenel--state 'recording)
+        (stenel--active-mode 'mic)
+        (stenel-mic-correction-model "corr-model")
+        (stenel-audio-correction-model "corr-model")
+        (stenel--corrector-state "ready")
+        (stenel--tcc-tap "active")
+        (stenel--tap-state "active")
+        (stenel--offline-local-only nil))
+    (should-not stenel--asr-paused)
+    (should (equal (stenel--mode-line-string) " [MIC·AEC]"))
+    ;; Global cloud ASR pause reported by Helper -> immediate visible badge.
+    (stenel-core--handle-error
+     (list :type "error" :session_id "st-mic-asr" :code "asr_paused"
+           :fatal :false :message "cloud ASR paused"))
+    (should stenel--asr-paused)
+    (should (equal (stenel--mode-line-string) " [MIC·ASR-OFF]"))
+    ;; Silent-zero Process Tap must stack with the ASR-OFF base.
+    (setq stenel--tcc-tap "silent_zero_suspected")
+    (should (equal (stenel--mode-line-string) " [MIC·ASR-OFF·TAP?]"))
+    ;; `audio' mode badge.
+    (setq stenel--tcc-tap "active"
+          stenel--active-mode 'audio)
+    (should (equal (stenel--mode-line-string) " [AUDIO·ASR-OFF]"))
+    ;; `draining'/teardown clears the badge.
+    (setq stenel--state 'draining)
+    (stenel-core--teardown-session)
+    (should-not stenel--asr-paused)
+    (should (equal (stenel--mode-line-string) "")))
+  ;; A new session starts clean, and killing the target buffer resets it again.
+  (stenel-test--with-writable-buffer " *st-asr-reset*" "笔记\n"
+    (let ((stenel--asr-paused t))
+      (cl-letf (((symbol-function 'stenel-ipc-send) (lambda (_obj) t))
+                ((symbol-function 'stenel-ipc-set-idle-p) #'ignore))
+        (stenel-core--begin-session (current-buffer) (point) 'mic nil)
+        (should (eq stenel--state 'starting))
+        (should-not stenel--asr-paused)
+        (setq stenel--asr-paused t)
+        (kill-buffer (current-buffer))
+        (should-not stenel--asr-paused)
+        (should (eq stenel--state 'idle))))))
+
+(ert-deftest stenel-test-two-step-conflict-survives-rev102-unchanged ()
+  "Verify a `rev=101' user conflict survives `rev=102' with `changed=:false'."
+  (stenel-test--with-writable-buffer " *st-2step-conflict*" ""
+    (let ((stenel-mic-correction-model "corr-model")
+          (stenel--state 'recording)
+          (stenel--active-mode 'mic)
+          (stenel--offline-local-only nil))
+      (let ((sess (stenel-buffer-create-session "st-mic-conf" :mode 'mic)))
+        (setq stenel--session sess
+              stenel--session-id "st-mic-conf")
+        (stenel-core--handle-event
+         (list :type "utterance_final" :segment_id "seg-000001"
+               :revision 100 :text "今天会议讨论k8s架构的按排" :will_correct t))
+        (should (equal (buffer-string) "今天会议讨论k8s架构的按排\n"))
+        ;; User capitalizes `k8s' -> manual edit.
+        (goto-char (point-min))
+        (search-forward "k8s")
+        (replace-match "K8s")
+        (should (equal (buffer-string) "今天会议讨论K8s架构的按排\n"))
+        ;; `rev=101' with `changed=t' -> conflict + mounted `stenel-merge' hunks.
+        (stenel-core--handle-event
+         (list :type "correction" :segment_id "seg-000001" :revision 101
+               :base_text "今天会议讨论k8s架构的按排"
+               :corrected_text "今天会议讨论Kubernetes架构的安排。"
+               :changed t))
+        (let ((rec (gethash "seg-000001" (stenel--session-segments sess))))
+          (should rec)
+          (should (eq (stenel--segment-state rec) 'conflict))
+          (should (= (stenel--segment-revision rec) 101)))
+        (let* ((seg-ov (stenel--segment-overlay
+                        (gethash "seg-000001" (stenel--session-segments sess))))
+               (hunks (cl-remove-if-not
+                       (lambda (ov) (overlay-get ov 'stenel-suggestion-p))
+                       (overlays-in (point-min) (point-max)))))
+          (should (overlay-buffer seg-ov))
+          (should (= (length hunks) 2))
+          ;; `rev=102' + `changed=:false' MUST only advance the revision: the
+          ;; pending conflict hunks and the `conflict' segment stay alive.
+          (stenel-core--handle-event
+           (list :type "correction" :segment_id "seg-000001" :revision 102
+                 :base_text "今天会议讨论K8s架构的按排"
+                 :corrected_text ""
+                 :changed :false))
+          (let ((rec2 (gethash "seg-000001" (stenel--session-segments sess))))
+            (should rec2)
+            (should (eq (stenel--segment-state rec2) 'conflict))
+            (should (= (stenel--segment-revision rec2) 102))
+            (should (overlay-buffer (stenel--segment-overlay rec2)))
+            (should (equal (cl-remove-if-not
+                            (lambda (ov) (overlay-get ov 'stenel-suggestion-p))
+                            (overlays-in (point-min) (point-max)))
+                           hunks)))
+          ;; Resolution still works cleanly after the unchanged `rev=102'.
+          (goto-char (point-min))
+          (stenel-next-hunk)
+          (stenel-accept-hunk)
+          (let ((left (cl-remove-if-not
+                       (lambda (ov) (overlay-get ov 'stenel-suggestion-p))
+                       (overlays-in (point-min) (point-max)))))
+            (should (= (length left) 1))
+            (goto-char (overlay-start (car left)))
+            (stenel-reject-hunk))
+          (should-not (gethash "seg-000001" (stenel--session-segments sess)))
+          (should-not (overlay-buffer seg-ov))
+          (should-not (cl-remove-if-not
+                       (lambda (ov) (overlay-get ov 'stenel-suggestion-p))
+                       (overlays-in (point-min) (point-max)))))
+        (stenel-buffer-destroy-session sess)))))
+
+(ert-deftest stenel-test-mic-drop-syncs-and-preserves-context-history ()
+  "Verify `mic' `drop=true' purges unmodified filler from history and keeps edited text."
+  (stenel-test--with-writable-buffer " *st-mic-drop-ctx*" ""
+    (let* ((snapshots nil)
+           (sess (stenel-buffer-create-session
+                  "st-mic-drop"
+                  :mode 'mic
+                  :on-context-snapshot (lambda (vec) (push vec snapshots)))))
+      ;; seg-1: unmodified pure filler -> `drop=true' deletes line AND syncs empty context.
+      (stenel-buffer-handle-final sess "seg-000001" 100 "嗯" t)
+      (should (equal (buffer-string) "嗯\n"))
+      (should (= (length (stenel-buffer-build-context-snapshot sess)) 1))
+      (setq snapshots nil)
+      (stenel-buffer-handle-correction sess "seg-000001" 102 "嗯" "" t t t)
+      (should (equal (buffer-string) ""))
+      (should (= (length (stenel-buffer-build-context-snapshot sess)) 0))
+      (should (= (length snapshots) 1))
+      (should (= (length (car snapshots)) 0))
+      ;; seg-2: user manually edits -> `drop=true' preserves buffer text AND recent-history.
+      (stenel-buffer-handle-final sess "seg-000002" 100 "那个" t)
+      (goto-char (point-min))
+      (search-forward "那个")
+      (replace-match "那个方案已确定")
+      (stenel-buffer-handle-correction sess "seg-000002" 102 "那个" "" t t t)
+      (should (equal (buffer-string) "那个方案已确定\n"))
+      (let ((ctx (stenel-buffer-build-context-snapshot sess)))
+        (should (= (length ctx) 1))
+        (should (equal (plist-get (aref ctx 0) :segment_id) "seg-000002"))
+        (should (equal (plist-get (aref ctx 0) :text) "那个方案已确定")))
+      (stenel-buffer-destroy-session sess))))
+
+(ert-deftest stenel-test-degraded-corrector-releases-overlay-on-rev101 ()
+  "Verify degraded corrector does not leak `seg-ov' waiting for `rev=102'."
+  (stenel-test--with-writable-buffer " *st-corr-deg*" ""
+    (let ((stenel-mic-correction-model "corr-model")
+          (stenel--state 'recording)
+          (stenel--active-mode 'mic)
+          (stenel--offline-local-only nil)
+          (stenel--corrector-state "degraded"))
+      (let ((sess (stenel-buffer-create-session "st-mic-deg" :mode 'mic)))
+        (setq stenel--session sess
+              stenel--session-id "st-mic-deg")
+        (stenel-core--handle-event
+         (list :type "utterance_final" :segment_id "seg-000001"
+               :revision 100 :text "本地草稿" :will_correct t))
+        (should (gethash "seg-000001" (stenel--session-segments sess)))
+        (stenel-core--handle-event
+         (list :type "correction" :segment_id "seg-000001"
+               :revision 101 :base_text "本地草稿"
+               :corrected_text "云端高精转写。" :changed t))
+        (should (equal (buffer-string) "云端高精转写。\n"))
+        (should-not (gethash "seg-000001" (stenel--session-segments sess)))
+        (stenel-buffer-destroy-session sess)))))
 
 (provide 'stenel-test)
 ;;; stenel-test.el ends here

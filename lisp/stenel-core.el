@@ -11,7 +11,8 @@
 ;;     `idle' / `installing' / `connecting' / `picking-app' /
 ;;     `starting' / `recording' / `draining'.
 ;; - Provide unified `global-mode-string' status badges for both `mic'
-;;   and `audio' modes (including `OFFLINE', `FOLDED', `NARROWED', `CORR-OFF').
+;;   and `audio' modes (including `OFFLINE', `ASR-OFF', `FOLDED',
+;;   `NARROWED', `CORR-OFF').
 ;; - Trigger non-blocking async installation automatically on first `start'
 ;;   when `(stenel-install-ready-p)' is nil, resuming seamlessly once ready.
 ;; - Keep UDS connected in warm `idle' state after `stop_session' completes
@@ -108,6 +109,9 @@ One of \"idle\", \"active\", \"waiting_for_target\", or
 (defvar stenel--offline-local-only nil
   "Non-nil when Helper is running in pure local offline Paraformer mode.")
 
+(defvar stenel--asr-paused nil
+  "Non-nil when Helper reported global cloud ASR pause (`asr_paused').")
+
 (defvar stenel--skip-helper-launch nil
   "Internal test hook: when non-nil, suppress `open -g -a' on IPC connect.")
 
@@ -136,9 +140,10 @@ One of \"idle\", \"active\", \"waiting_for_target\", or
        (if (eq stenel--active-mode 'mic)
            (let ((base (cond
                         (stenel--offline-local-only "MIC·OFFLINE")
+                        (stenel--asr-paused "MIC·ASR-OFF")
                         ((equal stenel--tcc-tap "silent_zero_suspected") "MIC·TAP?")
                         (t "MIC·AEC"))))
-             (when (and stenel--offline-local-only
+             (when (and (or stenel--offline-local-only stenel--asr-paused)
                         (equal stenel--tcc-tap "silent_zero_suspected"))
                (push "TAP?" tags))
              (when (stenel-buffer-anchor-folded-p stenel--session)
@@ -154,6 +159,9 @@ One of \"idle\", \"active\", \"waiting_for_target\", or
          ;; `audio' mode badge.
          (when stenel--offline-local-only
            (push "OFFLINE" tags))
+         (when (and (not stenel--offline-local-only)
+                    stenel--asr-paused)
+           (push "ASR-OFF" tags))
          (cond
           ((equal stenel--tap-state "silent_zero_suspected")
            (push "SILENT?" tags))
@@ -225,7 +233,8 @@ IDs have the form `st-mic-<timestamp>-<n>' or `st-aud-<timestamp>-<n>'."
           stenel--tap-state nil
           stenel--gtcrn-active nil
           stenel--corrector-state nil
-          stenel--offline-local-only nil)
+          stenel--offline-local-only nil
+          stenel--asr-paused nil)
     (stenel-core--clear-pending-target-marker)
     (when sess
       (stenel-buffer-destroy-session sess))
@@ -309,7 +318,8 @@ Assumes UDS IPC is connected and `hello' verified."
                           stenel--tap-state nil
                           stenel--gtcrn-active nil
                           stenel--corrector-state nil
-                          stenel--offline-local-only nil)
+                          stenel--offline-local-only nil
+                          stenel--asr-paused nil)
                     (stenel-core--clear-pending-target-marker)
                     (stenel--refresh-mode-line)
                     (message "stenel: 目标 buffer 已关闭，转写会话已自动停止")))))
@@ -324,6 +334,7 @@ Assumes UDS IPC is connected and `hello' verified."
           stenel--tap-state nil
           stenel--gtcrn-active nil
           stenel--offline-local-only nil
+          stenel--asr-paused nil
           stenel--corrector-state (if corr-model "ready" "disabled"))
     (stenel--ensure-mode-line)
     (stenel--refresh-mode-line)
@@ -528,6 +539,9 @@ Uses the original target buffer and cursor position captured before
        ((equal code "offline_degraded")
         (setq stenel--offline-local-only t
               stenel--corrector-state "disabled"))
+       ((equal code "asr_paused")
+        ;; Helper permanently locked cloud ASR (global Fatal); surface it loudly.
+        (setq stenel--asr-paused t))
        ((member code '("tap_silent_zero" "tcc_tap_silent_zero"))
         (setq stenel--tcc-tap "silent_zero_suspected"
               stenel--tap-state "silent_zero_suspected"))
@@ -585,9 +599,11 @@ Uses the original target buffer and cursor position captured before
        (when (and sess
                   (or (null sid)
                       (equal sid (stenel--session-session-id sess))))
-         (let ((expect-llm (and (eq stenel--active-mode 'audio)
-                                (not (null stenel-audio-correction-model))
-                                (not stenel--offline-local-only))))
+         (let ((expect-llm (and (not (null (stenel-core--correction-model-for-mode
+                                            stenel--active-mode)))
+                                (not stenel--offline-local-only)
+                                (not (member stenel--corrector-state
+                                             '("disabled" "degraded"))))))
            (stenel-buffer-handle-correction
             sess
             (or (plist-get msg :segment_id) "")

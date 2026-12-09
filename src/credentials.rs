@@ -22,6 +22,9 @@ pub const SILERO_VAD_FILENAME: &str = "silero_vad_16k.onnx";
 /// Canonical GTCRN causal speech denoiser ONNX filename (audio mode sidechain).
 pub const GTCRN_MODEL_FILENAME: &str = "gtcrn_simple.onnx";
 
+/// Canonical Pipecat Smart Turn v3.2 semantic end-of-turn ONNX filename (mic mode).
+pub const SMART_TURN_MODEL_FILENAME: &str = "smart-turn-v3.2-cpu.onnx";
+
 /// Canonical local streaming Paraformer INT8 model directory name.
 pub const PARAFORMER_MODEL_SUBDIR: &str =
     "sherpa-onnx-streaming-paraformer-trilingual-zh-cantonese-en";
@@ -39,6 +42,9 @@ pub const STENEL_CREDENTIALS_PATH_ENV: &str = "STENEL_CREDENTIALS_PATH";
 
 /// Environment variable overriding the GTCRN model file path.
 pub const STENEL_GTCRN_MODEL_PATH_ENV: &str = "STENEL_GTCRN_MODEL_PATH";
+
+/// Environment variable overriding the Smart Turn v3.2 model file path.
+pub const STENEL_SMART_TURN_MODEL_PATH_ENV: &str = "STENEL_SMART_TURN_MODEL_PATH";
 
 /// Environment variable overriding the local Paraformer model directory (plus the generic fallback).
 pub const STENEL_LOCAL_ASR_MODEL_DIR_ENV: &str = "STENEL_LOCAL_ASR_MODEL_DIR";
@@ -275,8 +281,7 @@ where
     let asr_api_key = lookup("CTAIGW_API_KEY");
     let asr_base_url = lookup("CTAIGW_BASE_URL").unwrap_or_else(|| DEFAULT_ASR_BASE_URL.to_owned());
     let correction_api_key = lookup("CORRECTION_API_KEY").or_else(|| asr_api_key.clone());
-    let correction_api_base =
-        lookup("CORRECTION_API_BASE").unwrap_or_else(|| asr_base_url.clone());
+    let correction_api_base = lookup("CORRECTION_API_BASE").unwrap_or_else(|| asr_base_url.clone());
 
     ResolvedCredentials {
         asr_api_key,
@@ -353,12 +358,14 @@ fn find_paraformer_in_root(root: &Path) -> Option<PathBuf> {
 pub struct ModelAssetPaths {
     pub silero_vad: Option<PathBuf>,
     pub gtcrn: Option<PathBuf>,
+    pub smart_turn_model: Option<PathBuf>,
     pub paraformer_dir: Option<PathBuf>,
     pub searched_dirs: Vec<PathBuf>,
 }
 
 impl ModelAssetPaths {
-    /// Resolve all three model assets (`silero_vad_16k.onnx`, `gtcrn_simple.onnx`, and
+    /// Resolve all four model assets (`silero_vad_16k.onnx`, `gtcrn_simple.onnx`,
+    /// `smart-turn-v3.2-cpu.onnx`, and
     /// `sherpa-onnx-streaming-paraformer-trilingual-zh-cantonese-en`) across the unified chain:
     ///
     /// 1. `explicit_models_dir` (from `start_session.models_dir` or `CoreEngineConfig`)
@@ -381,9 +388,7 @@ impl ModelAssetPaths {
         {
             push_unique(expand_tilde(dir));
         }
-        if let Some(env_dir) =
-            std::env::var_os(STENEL_MODELS_DIR_ENV).filter(|v| !v.is_empty())
-        {
+        if let Some(env_dir) = std::env::var_os(STENEL_MODELS_DIR_ENV).filter(|v| !v.is_empty()) {
             push_unique(expand_tilde(&PathBuf::from(env_dir)));
         }
         if let Some(xdg) = primary_xdg_models_dir() {
@@ -413,16 +418,33 @@ impl ModelAssetPaths {
         let gtcrn_env = std::env::var_os(STENEL_GTCRN_MODEL_PATH_ENV);
         let paraformer_env = std::env::var_os(STENEL_LOCAL_ASR_MODEL_DIR_ENV)
             .or_else(|| std::env::var_os(LOCAL_ASR_MODEL_DIR_ENV));
+        let smart_turn_env = std::env::var_os(STENEL_SMART_TURN_MODEL_PATH_ENV);
 
-        Self::resolve_from_roots(&roots, gtcrn_env.as_deref(), paraformer_env.as_deref())
+        Self::resolve_from_roots_with_overrides(
+            &roots,
+            gtcrn_env.as_deref(),
+            paraformer_env.as_deref(),
+            smart_turn_env.as_deref(),
+        )
     }
 
-    /// Pure deterministic asset resolver operating over explicit search roots and optional
-    /// per-asset environment overrides (ideal for unit tests without mutating global env).
+    /// Backward-compatible alias of [`Self::resolve_from_roots_with_overrides`] without a
+    /// Smart Turn override (existing call sites keep working unchanged).
     pub fn resolve_from_roots(
         roots: &[PathBuf],
         gtcrn_override: Option<&OsStr>,
         paraformer_override: Option<&OsStr>,
+    ) -> Self {
+        Self::resolve_from_roots_with_overrides(roots, gtcrn_override, paraformer_override, None)
+    }
+
+    /// Pure deterministic asset resolver operating over explicit search roots and optional
+    /// per-asset environment overrides (ideal for unit tests without mutating global env).
+    pub fn resolve_from_roots_with_overrides(
+        roots: &[PathBuf],
+        gtcrn_override: Option<&OsStr>,
+        paraformer_override: Option<&OsStr>,
+        smart_turn_override: Option<&OsStr>,
     ) -> Self {
         // 1. Silero VAD ONNX
         let silero_vad = roots.iter().find_map(|root| {
@@ -449,7 +471,20 @@ impl ModelAssetPaths {
             })
         };
 
-        // 3. Paraformer INT8 model dir (explicit non-empty override is authoritative)
+        // 3. Smart Turn v3.2 ONNX (identical authoritative-override semantics as GTCRN)
+        let smart_turn_model = if let Some(val) = smart_turn_override
+            && !val.to_string_lossy().trim().is_empty()
+        {
+            let p = expand_tilde(&PathBuf::from(val));
+            is_non_empty_file(&p).then_some(p)
+        } else {
+            roots.iter().find_map(|root| {
+                let candidate = root.join(SMART_TURN_MODEL_FILENAME);
+                is_non_empty_file(&candidate).then_some(candidate)
+            })
+        };
+
+        // 4. Paraformer INT8 model dir (explicit non-empty override is authoritative)
         let paraformer_dir = if let Some(val) = paraformer_override
             && !val.to_string_lossy().trim().is_empty()
         {
@@ -462,6 +497,7 @@ impl ModelAssetPaths {
         Self {
             silero_vad,
             gtcrn,
+            smart_turn_model,
             paraformer_dir,
             searched_dirs: roots.to_vec(),
         }
@@ -480,10 +516,8 @@ mod tests {
     impl TempDir {
         fn new(tag: &str) -> Self {
             let id = SEQ.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir().join(format!(
-                "st-cred-test-{tag}-{}-{id}",
-                std::process::id()
-            ));
+            let dir = std::env::temp_dir()
+                .join(format!("st-cred-test-{tag}-{}-{id}", std::process::id()));
             fs::create_dir_all(&dir).unwrap();
             Self(dir)
         }
@@ -555,29 +589,98 @@ mod tests {
         let r1 = td.0.join("r1");
         let r2 = td.0.join("r2");
         let r3 = td.0.join("r3");
+        let r4 = td.0.join("r4");
         fs::create_dir_all(&r1).unwrap();
         fs::create_dir_all(&r2).unwrap();
+        fs::create_dir_all(&r4).unwrap();
         fs::create_dir_all(r3.join(PARAFORMER_MODEL_SUBDIR)).unwrap();
 
         fs::write(r1.join(SILERO_VAD_FILENAME), b"vad").unwrap();
         fs::write(r2.join(GTCRN_MODEL_FILENAME), b"gtcrn").unwrap();
+        fs::write(r4.join(SMART_TURN_MODEL_FILENAME), b"smart-turn").unwrap();
         let pf = r3.join(PARAFORMER_MODEL_SUBDIR);
         fs::write(pf.join(PARAFORMER_FILE_ENCODER), b"enc").unwrap();
         fs::write(pf.join(PARAFORMER_FILE_DECODER), b"dec").unwrap();
         fs::write(pf.join(PARAFORMER_FILE_TOKENS), b"tok").unwrap();
 
-        let assets = ModelAssetPaths::resolve_from_roots(&[r1.clone(), r2.clone(), r3.clone()], None, None);
+        let roots = [r1.clone(), r2.clone(), r3.clone(), r4.clone()];
+        let assets = ModelAssetPaths::resolve_from_roots(&roots, None, None);
         assert_eq!(assets.silero_vad, Some(r1.join(SILERO_VAD_FILENAME)));
         assert_eq!(assets.gtcrn, Some(r2.join(GTCRN_MODEL_FILENAME)));
+        assert_eq!(
+            assets.smart_turn_model,
+            Some(r4.join(SMART_TURN_MODEL_FILENAME))
+        );
         assert_eq!(assets.paraformer_dir, Some(pf));
 
         // Explicit non-existent GTCRN override deterministically disables GTCRN.
         let missing_override = td.0.join("no-gtcrn.onnx");
-        let assets_no_gtcrn = ModelAssetPaths::resolve_from_roots(
-            &[r1, r2, r3],
-            Some(missing_override.as_os_str()),
-            None,
-        );
+        let assets_no_gtcrn =
+            ModelAssetPaths::resolve_from_roots(&roots, Some(missing_override.as_os_str()), None);
         assert!(assets_no_gtcrn.gtcrn.is_none());
+        // ... and must not disturb the other assets.
+        assert_eq!(
+            assets_no_gtcrn.smart_turn_model,
+            Some(r4.join(SMART_TURN_MODEL_FILENAME))
+        );
+
+        // Backward-compatible 3-argument resolver == 4-argument resolver with `None`.
+        let compat = ModelAssetPaths::resolve_from_roots_with_overrides(&roots, None, None, None);
+        assert_eq!(compat.smart_turn_model, assets.smart_turn_model);
+        assert_eq!(compat.gtcrn, assets.gtcrn);
+    }
+
+    #[test]
+    fn smart_turn_model_override_semantics_match_gtcrn() {
+        let td = TempDir::new("smart-turn");
+        let root = td.0.join("models");
+        fs::create_dir_all(&root).unwrap();
+        let fallback = root.join(SMART_TURN_MODEL_FILENAME);
+        fs::write(&fallback, b"fallback-smart-turn").unwrap();
+
+        let roots = [root.clone()];
+
+        // 1. Fallback root search works with no override.
+        let assets = ModelAssetPaths::resolve_from_roots_with_overrides(&roots, None, None, None);
+        assert_eq!(assets.smart_turn_model, Some(fallback.clone()));
+
+        // 2. A non-empty explicit override is authoritative and wins over the roots.
+        let explicit = td.0.join("explicit-smart-turn.onnx");
+        fs::write(&explicit, b"explicit").unwrap();
+        let assets_override = ModelAssetPaths::resolve_from_roots_with_overrides(
+            &roots,
+            None,
+            None,
+            Some(explicit.as_os_str()),
+        );
+        assert_eq!(assets_override.smart_turn_model, Some(explicit));
+
+        // 3. A missing explicit override deterministically yields `None` (graceful degradation).
+        let missing = td.0.join("missing-smart-turn.onnx");
+        let assets_missing = ModelAssetPaths::resolve_from_roots_with_overrides(
+            &roots,
+            None,
+            None,
+            Some(missing.as_os_str()),
+        );
+        assert!(assets_missing.smart_turn_model.is_none());
+
+        // 4. An empty / whitespace-only override falls back to root search.
+        let blank = OsStr::new("   ");
+        let assets_blank =
+            ModelAssetPaths::resolve_from_roots_with_overrides(&roots, None, None, Some(blank));
+        assert_eq!(assets_blank.smart_turn_model, Some(fallback));
+
+        // 5. GTCRN and Smart Turn overrides are independent.
+        let gtcrn_file = td.0.join("gtcrn_simple.onnx");
+        fs::write(&gtcrn_file, b"gtcrn").unwrap();
+        let assets_both = ModelAssetPaths::resolve_from_roots_with_overrides(
+            &[root],
+            Some(gtcrn_file.as_os_str()),
+            None,
+            Some(missing.as_os_str()),
+        );
+        assert_eq!(assets_both.gtcrn, Some(gtcrn_file));
+        assert!(assets_both.smart_turn_model.is_none());
     }
 }

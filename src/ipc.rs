@@ -72,6 +72,10 @@ pub mod error_code {
     pub const ASR_BAD_REQUEST: &str = "asr_bad_request";
     pub const ASR_PAYLOAD_TOO_LARGE: &str = "asr_payload_too_large";
     pub const ASR_REQUEST_FAILED: &str = "asr_request_failed";
+    /// Global cloud ASR circuit-breaker tripped (401/403/billing/model config). Emacs renders
+    /// this non-fatal code as `[MIC·ASR-OFF]` / `[AUDIO·ASR-OFF]` in the mode line instead of
+    /// silently black-holing every subsequent utterance.
+    pub const ASR_PAUSED: &str = "asr_paused";
     pub const CORRECTOR_UNREACHABLE: &str = "corrector_unreachable";
     pub const CORRECTOR_AUTH_FAILED: &str = "corrector_auth_failed";
     pub const CORRECTOR_MODEL_MISSING: &str = "corrector_model_missing";

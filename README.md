@@ -2,13 +2,32 @@
 
 `stenel` 是 macOS（Apple Silicon）上的**实时语音转写包**：把麦克风或系统音频的识别结果，**就地写入你当前正在编辑的 Emacs 缓冲区**，并以三方合并（3-way merge）的方式让你逐块采纳/拒绝纠错建议。
 
-- **`stenel-mic`**：物理麦克风 HAL 采集 + 独立进程音频 Tap 作为回声参考 + WebRTC **AEC3** 回声消除，48 kHz 全链路。
+- **`stenel-mic`**：物理麦克风 HAL 采集 + 独立进程音频 Tap 作为回声参考 + WebRTC **AEC3** 回声消除，`sonora` **NS（Moderate）+ AGC2** 会议室远场增益增强，48 kHz 全链路；**Silero + GTCRN 侧链**双 VAD，配合 **Pipecat Smart Turn v3.2** 做语义判停。
 - **`stenel-audio`**：全局系统音频（视频/浏览器/播放器）采集，**Tap-Only、零麦克风 API**，GTCRN 降噪侧链。
 - **`stenel-app`**：从当前正在发声的进程里挑一个 App 定向采集（同样零麦克风 API）。
-- **就地三方合并**：流式本地 Paraformer INT8 预览 + 云端 ASR 精修 + 领域 LLM 纠错，差异以 hunk 形式叠加在原位文本上，`M-x stenel-accept-hunk` 逐块定稿。
+- **就地三方合并**：流式本地 Paraformer INT8 预览 + **渐进两步回写**（`rev=101` 云端 ASR 先落地 → `rev=102` 跨句微批 LLM 纠错），差异以 hunk 形式叠加在原位文本上，`M-x stenel-accept-hunk` 逐块定稿。
 - **0 ms 启动开销**：纯 Elisp autoload 命令，无 `:pre-build`、无 `load` 期副作用、零默认键位。
 - **不可见**：Helper 只装在 `.noindex` 目录中（Spotlight/Alfred 不索引），`LSUIElement = true`（Dock 无图标）。
 - **零常驻**：空闲 **60 秒**自动退出，退出后 **0 个后台进程 / 0 MB RSS**。
+
+## v0.2.0 关键改进
+
+### 麦克风前端：`sonora` NS + AGC2、GTCRN 侧链 VAD
+
+- **NS + AGC2**：处理链固定为 `HPF → AEC3 → NS(Moderate) → AGC2`。会议室远场语音常常只有 `-45 ~ -60 dBFS`，中等强度降噪先压，再由 AGC2 的自适应数字增益把语音拉到可用电平；AGC2 的增益受 RNN-VAD 门控，**安静段不会把噪声底抬上来**（测试断言：噪声底增益 < 2 dB，语音段增益显著）。
+- **GTCRN 侧链 VAD**：`gtcrn_simple.onnx` 只跑**侧链副本**（Role = Silero-only），给 VAD 提供去噪后的打分素材；送给 ASR 的仍然是 `sonora` 处理后的主流，因此 ASR 永远不会拿到被增强器二次改形的音频。侧链模型缺失/推理失败时**零延迟旁路**并只上报一条非致命 `gtcrn_unavailable`。
+- **Smart Turn v3.2 语义判停**：Pipecat `smart-turn-v3.2-cpu.onnx`（纯 Rust Whisper log-Mel 前端 + 静态 ORT C API，无新 crate、无第三方 `.dylib`）。尾部静音满 **384 ms** 时做一次模型判定：`prob ≥ 0.50` 判为句末，**384 ms 提前收口**（只留 6 帧尾巴）；`prob < 0.50` 判为句中停顿，把 hangover 上限延到 **1,280 ms**，不再把一句话从中间剪断。
+
+### 渐进两步回写：`rev=101` 与 `rev=102`
+
+- **`rev=101`**：句末一到就用云端 ASR 精修结果**先落地**，文本立即可见、可编辑，不必等 LLM。
+- **`rev=102`**：纠错器把 `1 ~ 4` 句、`2.5 s` 窗口内的句子聚合成**跨句微批**，带只读 `[CONTEXT]` 上文 + `[TARGET]` 逐句行发送，返回的每条 verdict 再以 `rev ≥ 102` 叠加为新的 hunk。上下文只读、逐句校验，**不跨句改写**。
+
+### 错误隔离：单句 400 不熔断整场会话
+
+- 只有**全局**鉴权/计费/模型错误码才会进场级熔断（`code = "asr_paused"`）；普通 `400`/`422`/`DataInspectionFailed`/`InvalidParameter` 等**单句拒收**只降级该句（回退本地 Paraformer 文本），后续句照常走云端。
+- 熔断发生时 mode line 显示 `[MIC·ASR-OFF]` / `[AUDIO·ASR-OFF]`（TAP 异常可叠加为 `[MIC·ASR-OFF·TAP?]`），**录音不中断**，会话边界自动复位。
+
 
 ## 系统要求
 
@@ -150,7 +169,7 @@ export STENEL_CODESIGN_ID="$(security find-identity -v -p codesigning | awk '/St
 
 | 命令 | 作用 |
 | --- | --- |
-| `stenel-mic` | 麦克风模式：物理麦克风 + AEC3 回声消除，实时转写进当前可写缓冲区 |
+| `stenel-mic` | 麦克风模式：物理麦克风 + AEC3 回声消除 + NS/AGC2 远场增益，Silero+GTCRN 侧链 VAD 与 Smart Turn v3.2 语义判停，实时转写进当前可写缓冲区 |
 | `stenel-audio` | 系统音频模式：全局 Tap 采集（排除 Helper 自身），零麦克风 API |
 | `stenel-app` | 选择模式：列出正在发声的 App，选一个定向采集 |
 | `stenel-stop` | 优雅停止（尾部音频排空与收尾转写）；排空中再调一次则强制停止 |
@@ -187,7 +206,9 @@ export STENEL_CODESIGN_ID="$(security find-identity -v -p codesigning | awk '/St
 | `stenel-models-dir` | `nil` | 模型根目录；`nil` = `${XDG_DATA_HOME:-~/.local/share}/stenel/models` |
 | `stenel-credentials-file` | `nil` | 凭据文件路径；`nil` = `~/.config/stenel/credentials.env`，缺失时按回退链查找 |
 
-Helper 侧的少量环境变量（一般无需设置）：`STENEL_MODELS_DIR`、`STENEL_CREDENTIALS_PATH`、`STENEL_IDLE_EXIT_SECS`（默认 `60`）、`STENEL_IPC_SOCKET_DIR`、`STENEL_GTCRN_MODEL_PATH`。
+Helper 侧的少量环境变量（一般无需设置）：`STENEL_MODELS_DIR`、`STENEL_CREDENTIALS_PATH`、`STENEL_IDLE_EXIT_SECS`（默认 `60`）、`STENEL_IPC_SOCKET_DIR`、`STENEL_GTCRN_MODEL_PATH`、`STENEL_SMART_TURN_MODEL_PATH`。
+
+`STENEL_SMART_TURN_MODEL_PATH` 可显式指定 Smart Turn v3.2 语义判停模型（默认在模型目录下按哈希查找 `smart-turn-v3.2-cpu.onnx`）；找不到时 Helper 自动退化为固定 hangover 句末检测，录音不中断。该模型已纳入 `scripts/install.sh` 的下载/校验清单（6/6 必装模型之一），并被 `M-x stenel-doctor` 逐一校验 SHA-256。
 
 ## 架构：隐藏 Helper、隐私与生命周期
 

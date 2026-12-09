@@ -681,7 +681,16 @@ struct NestedError {
 
 #[derive(Debug)]
 enum AsrHttpError {
+    /// Global fatal configuration error: ONLY `401/402/403/404` and explicit global
+    /// auth/billing/model error codes may pause cloud ASR for the rest of the session.
     Fatal {
+        code: &'static str,
+        message: String,
+    },
+    /// Single-segment rejection (generic `400`/`422`/`DataInspectionFailed`/`InvalidParameter`,
+    /// malformed or empty audio chunk). NEVER pauses cloud ASR: only this segment falls back to
+    /// the local draft and subsequent segments keep calling the cloud gateway (027 §2.4).
+    PerSegmentRejected {
         code: &'static str,
         message: String,
     },
@@ -763,6 +772,7 @@ fn classify_http_error(
     );
 
     match status {
+        // Only authenticated/billing/forbidden are truly session-global (027 §2.4).
         StatusCode::UNAUTHORIZED | StatusCode::PAYMENT_REQUIRED | StatusCode::FORBIDDEN => {
             AsrHttpError::Fatal {
                 code: ERR_ASR_AUTH_FAILED,
@@ -784,9 +794,34 @@ fn classify_http_error(
             let code_l = err_code.as_deref().unwrap_or("").to_ascii_lowercase();
             let msg_l = err_msg.to_ascii_lowercase();
 
-            let is_model_err = code_l.contains("model")
-                || code_l.contains("invalidmodel")
+            // Explicit global auth / billing / access error codes wrapped in HTTP 400.
+            let is_auth_err = [
+                "invalidapikey",
+                "invalid_api_key",
+                "arrearage",
+                "accessdenied",
+                "unauthorized",
+                "forbidden",
+            ]
+            .iter()
+            .any(|needle| code_l.contains(needle))
+                || msg_l.contains("invalid api key")
+                || msg_l.contains("invalid api-key")
+                || msg_l.contains("arrearage")
+                || msg_l.contains("account is in arrears");
+            if is_auth_err {
+                return AsrHttpError::Fatal {
+                    code: ERR_ASR_AUTH_FAILED,
+                    message: formatted,
+                };
+            }
+
+            let is_model_err = code_l.contains("invalidmodel")
+                || code_l.contains("invalid_model")
                 || code_l.contains("modelnotfound")
+                || code_l.contains("model_not_found")
+                || code_l.contains("unsupportedmodel")
+                || code_l.contains("model_not_supported")
                 || (msg_l.contains("model")
                     && (msg_l.contains("not found")
                         || msg_l.contains("invalid")
@@ -826,12 +861,15 @@ fn classify_http_error(
                 };
             }
 
-            AsrHttpError::Fatal {
+            // EVERY other HTTP 400 (DataInspectionFailed / InvalidParameter / malformed or
+            // empty audio chunk / generic 400) is a single-segment rejection: NEVER pause.
+            AsrHttpError::PerSegmentRejected {
                 code: ERR_ASR_BAD_REQUEST,
                 message: formatted,
             }
         }
-        _ => AsrHttpError::Fatal {
+        // HTTP 422 Unprocessable Entity and every other non-2xx status is single-segment only.
+        _ => AsrHttpError::PerSegmentRejected {
             code: ERR_ASR_BAD_REQUEST,
             message: formatted,
         },
@@ -929,6 +967,12 @@ async fn post_asr_once(
     };
 
     if !status.is_success() {
+        let elapsed_ms = started.elapsed().as_millis();
+        eprintln!(
+            "stenel-audio-asr: HTTP {} error segment_id={seg} attempt={attempt} elapsed_ms={elapsed_ms} body={}",
+            status.as_u16(),
+            truncate_chars(text_body.trim(), 240)
+        );
         return Err(classify_http_error(status, &headers, &text_body));
     }
 
@@ -939,6 +983,11 @@ async fn post_asr_once(
 
     // Some gateways wrap errors inside an HTTP 200 payload with `code`.
     if parsed.code.is_some() && parsed.extract_transcript().is_none() {
+        let elapsed_ms = started.elapsed().as_millis();
+        eprintln!(
+            "stenel-audio-asr: HTTP 200 error payload segment_id={seg} attempt={attempt} elapsed_ms={elapsed_ms} body={}",
+            truncate_chars(text_body.trim(), 240)
+        );
         return Err(classify_http_error(
             StatusCode::BAD_REQUEST,
             &headers,
@@ -981,7 +1030,13 @@ fn join_split_texts(left: &str, right: &str) -> String {
 #[derive(Debug)]
 enum FinalSubtaskOutcome {
     Ok(String),
+    /// Global fatal configuration error (`401/402/403/404` or explicit global auth/model code).
     Fatal {
+        code: &'static str,
+        message: String,
+    },
+    /// Single-segment rejection: never fatal, never retried, only this segment is skipped.
+    PerSegmentRejected {
         code: &'static str,
         message: String,
     },
@@ -1019,8 +1074,8 @@ async fn post_with_final_retries(
             });
         }
         let remaining = deadline.saturating_duration_since(now);
-        // Clamp each single attempt to `final_attempt_timeout` (default 7 s) so a hung upstream
-        // gateway node on attempt 1 cannot consume the entire 15 s budget and starve retries.
+        // Clamp each single attempt to `final_attempt_timeout` (default 12 s) so a hung upstream
+        // gateway node on attempt 1 cannot consume the entire 25 s budget and starve retries.
         let attempt_timeout = remaining.min(timings.final_attempt_timeout);
         let attempt_num = attempt + 1;
         let attempt_started = Instant::now();
@@ -1139,6 +1194,10 @@ async fn execute_final_request(
         Err(AsrHttpError::Fatal { code, message }) => {
             (FinalSubtaskOutcome::Fatal { code, message }, None)
         }
+        Err(AsrHttpError::PerSegmentRejected { code, message }) => (
+            FinalSubtaskOutcome::PerSegmentRejected { code, message },
+            None,
+        ),
         Err(AsrHttpError::PayloadTooLarge { message: msg_413 }) => {
             // Single-level midpoint lowest-energy 32 ms valley split, submitted sequentially.
             let split_idx = find_midpoint_valley_split(pcm);
@@ -1171,6 +1230,12 @@ async fn execute_final_request(
                 }
                 Err(AsrHttpError::Fatal { code, message }) => {
                     return (FinalSubtaskOutcome::Fatal { code, message }, Some(msg_413));
+                }
+                Err(AsrHttpError::PerSegmentRejected { code, message }) => {
+                    return (
+                        FinalSubtaskOutcome::PerSegmentRejected { code, message },
+                        Some(msg_413),
+                    );
                 }
                 Err(AsrHttpError::Transient { message })
                 | Err(AsrHttpError::PayloadTooLarge { message })
@@ -1207,6 +1272,10 @@ async fn execute_final_request(
                 Err(AsrHttpError::Fatal { code, message }) => {
                     (FinalSubtaskOutcome::Fatal { code, message }, Some(msg_413))
                 }
+                Err(AsrHttpError::PerSegmentRejected { code, message }) => (
+                    FinalSubtaskOutcome::PerSegmentRejected { code, message },
+                    Some(msg_413),
+                ),
                 Err(AsrHttpError::Transient { message })
                 | Err(AsrHttpError::PayloadTooLarge { message })
                 | Err(AsrHttpError::RateLimited { message, .. }) => {
@@ -1236,10 +1305,13 @@ pub enum CloudRefineResult {
         /// Non-`None` when HTTP 413 halved the shared dynamic hard cap (floor 6000 ms).
         new_hard_cap_ms: Option<u64>,
     },
-    /// Non-fatal fallback (short audio, active 429 cooldown, cloud refiner already paused,
-    /// transient failure, or 15 s budget exceeded). Callers fall back to the local draft.
+    /// Non-fatal fallback (short audio, 429 cooldown exceeding the wait budget, cloud refiner
+    /// already paused, single-segment rejection, transient failure, or 25 s budget exceeded).
+    /// Callers fall back to the local draft.
     Fallback { reason: String },
-    /// First-time auth / model / request configuration error (`401/402/403/404/400`).
+    /// First-time GLOBAL auth / billing / model configuration error (`401/402/403/404`, or an
+    /// explicit global auth/billing/model code inside HTTP 400). Single-segment 400/422 rejections
+    /// are NOT fatal and never trip this circuit-breaker.
     /// Atomically trips the shared `paused` circuit-breaker so concurrent tasks receive
     /// [`CloudRefineResult::Fallback`] while only this caller emits a single alert.
     FatalConfig { code: &'static str, message: String },
@@ -1284,6 +1356,7 @@ pub struct CloudAsrRefiner {
     cooldown_until_ms: Arc<AtomicU64>,
     max_utterance_ms: Arc<AtomicU64>,
     paused: Arc<AtomicBool>,
+    ever_succeeded: Arc<AtomicBool>,
     timings: AsrTimings,
 }
 
@@ -1337,6 +1410,7 @@ impl CloudAsrRefiner {
             cooldown_until_ms: Arc::clone(&self.cooldown_until_ms),
             max_utterance_ms: Arc::clone(&self.max_utterance_ms),
             paused: Arc::clone(&self.paused),
+            ever_succeeded: Arc::clone(&self.ever_succeeded),
             timings: self.timings,
         }
     }
@@ -1365,6 +1439,7 @@ impl CloudAsrRefiner {
             cooldown_until_ms,
             max_utterance_ms,
             paused,
+            ever_succeeded: Arc::new(AtomicBool::new(false)),
             timings,
         })
     }
@@ -1388,7 +1463,8 @@ impl CloudAsrRefiner {
         })
     }
 
-    /// Whether the cloud refiner has tripped its session circuit-breaker (`401/402/403/404/400`).
+    /// Whether the cloud refiner has tripped its session circuit-breaker (`401/402/403/404` or an
+    /// explicit global auth/billing/model code inside HTTP 400).
     #[inline]
     pub fn is_paused(&self) -> bool {
         self.paused.load(Ordering::Acquire)
@@ -1499,12 +1575,40 @@ impl CloudAsrRefiner {
         };
 
         match outcome {
-            FinalSubtaskOutcome::Ok(raw_text) => CloudRefineResult::Ok {
-                text: raw_text.trim().to_owned(),
-                payload_too_large_msg,
-                new_hard_cap_ms,
-            },
+            FinalSubtaskOutcome::Ok(raw_text) => {
+                self.ever_succeeded.store(true, Ordering::Release);
+                CloudRefineResult::Ok {
+                    text: raw_text.trim().to_owned(),
+                    payload_too_large_msg,
+                    new_hard_cap_ms,
+                }
+            }
+            FinalSubtaskOutcome::PerSegmentRejected { code, message } => {
+                // NEVER trip the session circuit-breaker for a single rejected segment!
+                eprintln!(
+                    "stenel-audio-asr: per-segment rejected (cloud ASR stays active) segment_id={} code={code}: {message}",
+                    segment_id.unwrap_or("-")
+                );
+                CloudRefineResult::Fallback {
+                    reason: format!("{code}: {message}"),
+                }
+            }
             FinalSubtaskOutcome::Fatal { code, message } => {
+                if self.ever_succeeded.load(Ordering::Acquire)
+                    && code == ERR_ASR_DATA_URI_UNSUPPORTED
+                {
+                    eprintln!(
+                        "stenel-audio-asr: mid-session data_uri 400 downgraded to per-segment fallback (cloud ASR stays active) segment_id={} code={code}: {message}",
+                        segment_id.unwrap_or("-")
+                    );
+                    return CloudRefineResult::Fallback {
+                        reason: format!("{code}: {message}"),
+                    };
+                }
+                eprintln!(
+                    "stenel-audio-asr: GLOBAL FATAL pausing cloud ASR for session segment_id={} code={code}: {message}",
+                    segment_id.unwrap_or("-")
+                );
                 // Atomic single-report circuit-breaker across concurrent tasks.
                 if !self.paused.swap(true, Ordering::AcqRel) {
                     CloudRefineResult::FatalConfig { code, message }
@@ -2018,6 +2122,21 @@ impl ActorState {
                 self.cancel.cancel();
                 return;
             }
+            Err(AsrHttpError::PerSegmentRejected { code, message }) => {
+                // Single-segment rejection of a volatile interim: log only, never pause.
+                eprintln!(
+                    "stenel-audio-asr: interim per-segment rejected (cloud ASR stays active) segment_id={} code={code}: {message}",
+                    res.segment_id
+                );
+                let _ = self
+                    .event_tx
+                    .send(AsrEvent::Error {
+                        code: code.to_owned(),
+                        fatal: false,
+                        message,
+                    })
+                    .await;
+            }
             Err(AsrHttpError::RateLimited { retry_after_ms, .. }) => {
                 let cd_ms = retry_after_ms.unwrap_or(self.timings.default_rate_limit_cooldown_ms);
                 record_cooldown(&self.cooldown_until_ms, cd_ms);
@@ -2085,6 +2204,24 @@ impl ActorState {
                         })
                         .await;
                     self.cancel.cancel();
+                }
+                None
+            }
+            FinalSubtaskOutcome::PerSegmentRejected { code, message } => {
+                // NEVER set `fatal_aborted`: only this segment is skipped, cloud ASR stays active.
+                if !self.fatal_aborted {
+                    eprintln!(
+                        "stenel-audio-asr: final per-segment rejected, skipping segment only segment_id={} code={code}: {message}",
+                        res.segment_id
+                    );
+                    let _ = self
+                        .event_tx
+                        .send(AsrEvent::Error {
+                            code: code.to_owned(),
+                            fatal: false,
+                            message,
+                        })
+                        .await;
                 }
                 None
             }
@@ -3052,9 +3189,44 @@ mod tests {
             ),
             AsrHttpError::Fatal { code: ERR_ASR_DATA_URI_UNSUPPORTED, .. }
         ));
+        // Generic HTTP 400 (bad JSON / DataInspectionFailed / InvalidParameter) is a
+        // SINGLE-SEGMENT rejection and must never pause cloud ASR for the session.
         assert!(matches!(
             classify_http_error(StatusCode::BAD_REQUEST, &empty_hdrs, r#"{"message":"bad json"}"#),
-            AsrHttpError::Fatal { code: ERR_ASR_BAD_REQUEST, .. }
+            AsrHttpError::PerSegmentRejected { code: ERR_ASR_BAD_REQUEST, .. }
+        ));
+        assert!(matches!(
+            classify_http_error(
+                StatusCode::BAD_REQUEST,
+                &empty_hdrs,
+                r#"{"code":"DataInspectionFailed","message":"inappropriate content"}"#
+            ),
+            AsrHttpError::PerSegmentRejected { code: ERR_ASR_BAD_REQUEST, .. }
+        ));
+        assert!(matches!(
+            classify_http_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                &empty_hdrs,
+                r#"{"code":"InvalidParameter","message":"unprocessable"}"#
+            ),
+            AsrHttpError::PerSegmentRejected { code: ERR_ASR_BAD_REQUEST, .. }
+        ));
+        // Explicit global auth/billing codes wrapped in HTTP 400 remain fatal.
+        assert!(matches!(
+            classify_http_error(
+                StatusCode::BAD_REQUEST,
+                &empty_hdrs,
+                r#"{"code":"InvalidApiKey","message":"bad key"}"#
+            ),
+            AsrHttpError::Fatal { code: ERR_ASR_AUTH_FAILED, .. }
+        ));
+        assert!(matches!(
+            classify_http_error(
+                StatusCode::BAD_REQUEST,
+                &empty_hdrs,
+                r#"{"code":"Arrearage","message":"account is in arrears"}"#
+            ),
+            AsrHttpError::Fatal { code: ERR_ASR_AUTH_FAILED, .. }
         ));
         assert!(matches!(
             classify_http_error(StatusCode::PAYLOAD_TOO_LARGE, &empty_hdrs, "too large"),
@@ -3069,5 +3241,200 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn per_segment_400_falls_back_without_pausing_and_next_segment_refines() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+
+        let (base_url, _conns, stop_srv, _srv) = spawn_mock_asr_server(move |_req| {
+            let n = hits_bg.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                MockHttpResponse::json(
+                    400,
+                    r#"{"code":"DataInspectionFailed","message":"inappropriate content"}"#,
+                )
+            } else {
+                MockHttpResponse::json(200, dashscope_ok_json("下一句正常识别"))
+            }
+        })
+        .await;
+
+        let paused = Arc::new(AtomicBool::new(false));
+        let refiner = CloudAsrRefiner::new(
+            AsrSessionConfig {
+                base_url,
+                api_key: "k".into(),
+                model: "m".into(),
+            },
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(INITIAL_HARD_CAP_MS)),
+            Arc::clone(&paused),
+        )
+        .unwrap();
+
+        let cancel = CancellationToken::new();
+        let pcm = vec![42i16; 3_200];
+
+        match refiner
+            .refine_pcm_for_segment("seg-000001", &pcm, "", &cancel)
+            .await
+        {
+            CloudRefineResult::Fallback { reason } => {
+                assert!(reason.contains(ERR_ASR_BAD_REQUEST), "reason={reason}");
+                assert!(reason.contains("DataInspectionFailed"), "reason={reason}");
+            }
+            other => panic!("generic 400 must produce Fallback, got {other:?}"),
+        }
+        assert!(!refiner.is_paused());
+        assert!(!paused.load(Ordering::Acquire));
+
+        let second = refiner
+            .refine_pcm_for_segment("seg-000002", &pcm, "", &cancel)
+            .await;
+        assert_eq!(
+            second,
+            CloudRefineResult::Ok {
+                text: "下一句正常识别".into(),
+                payload_too_large_msg: None,
+                new_hard_cap_ms: None,
+            }
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        stop_srv.cancel();
+    }
+
+    #[tokio::test]
+    async fn auth_and_model_errors_pause_refiner_once_and_return_fatal_config() {
+        let cases: &[(u16, &str, &str)] = &[
+            (
+                403,
+                r#"{"code":"AccessDenied","message":"forbidden"}"#,
+                ERR_ASR_AUTH_FAILED,
+            ),
+            (
+                400,
+                r#"{"code":"InvalidApiKey","message":"bad key"}"#,
+                ERR_ASR_AUTH_FAILED,
+            ),
+            (
+                400,
+                r#"{"code":"Arrearage","message":"account is in arrears"}"#,
+                ERR_ASR_AUTH_FAILED,
+            ),
+            (
+                400,
+                r#"{"code":"ModelNotFound","message":"model does not exist"}"#,
+                ERR_ASR_MODEL_INVALID,
+            ),
+        ];
+
+        for &(status, body, expected_code) in cases {
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_bg = Arc::clone(&hits);
+            let body_owned = body.to_owned();
+            let (base_url, _conns, stop_srv, _srv) = spawn_mock_asr_server(move |_req| {
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                MockHttpResponse::json(status, body_owned.clone())
+            })
+            .await;
+
+            let paused = Arc::new(AtomicBool::new(false));
+            let refiner = CloudAsrRefiner::new(
+                AsrSessionConfig {
+                    base_url,
+                    api_key: "bad".into(),
+                    model: "m".into(),
+                },
+                Arc::new(AtomicU64::new(0)),
+                Arc::new(AtomicU64::new(INITIAL_HARD_CAP_MS)),
+                Arc::clone(&paused),
+            )
+            .unwrap();
+
+            let cancel = CancellationToken::new();
+            let pcm = vec![5i16; 3_200];
+            let first = refiner.refine_pcm(&pcm, "", &cancel).await;
+            match first {
+                CloudRefineResult::FatalConfig { code, .. } => {
+                    assert_eq!(code, expected_code, "status={status} body={body}");
+                }
+                other => panic!("status={status} body={body} must be FatalConfig, got {other:?}"),
+            }
+            assert!(refiner.is_paused(), "status={status} must pause the refiner");
+            assert!(paused.load(Ordering::Acquire));
+
+            // Subsequent calls must never touch HTTP again.
+            let hits_before = hits.load(Ordering::SeqCst);
+            assert_eq!(
+                refiner.refine_pcm(&pcm, "", &cancel).await,
+                CloudRefineResult::Fallback {
+                    reason: "cloud_asr_paused".into(),
+                }
+            );
+            assert_eq!(hits.load(Ordering::SeqCst), hits_before);
+            stop_srv.cancel();
+        }
+    }
+
+    #[tokio::test]
+    async fn mid_session_model_inference_and_base64_400_do_not_pause_after_success() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let (base_url, _conns, stop_srv, _srv) = spawn_mock_asr_server(move |_req| {
+            match hits_bg.fetch_add(1, Ordering::SeqCst) {
+                0 => MockHttpResponse::json(200, dashscope_ok_json("第一句成功")),
+                1 => MockHttpResponse::json(
+                    400,
+                    r#"{"code":"ModelInferenceError","message":"internal model decode error"}"#,
+                ),
+                2 => MockHttpResponse::json(
+                    400,
+                    r#"{"code":"InvalidParameter","message":"invalid base64 audio payload"}"#,
+                ),
+                _ => MockHttpResponse::json(200, dashscope_ok_json("第四句仍然正常")),
+            }
+        })
+        .await;
+
+        let paused = Arc::new(AtomicBool::new(false));
+        let refiner = CloudAsrRefiner::new(
+            AsrSessionConfig {
+                base_url,
+                api_key: "k".into(),
+                model: "m".into(),
+            },
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(INITIAL_HARD_CAP_MS)),
+            Arc::clone(&paused),
+        )
+        .unwrap();
+        let cancel = CancellationToken::new();
+        let pcm = vec![9i16; 3_200];
+
+        assert!(matches!(
+            refiner.refine_pcm_for_segment("seg-000001", &pcm, "", &cancel).await,
+            CloudRefineResult::Ok { text, .. } if text == "第一句成功"
+        ));
+        assert!(matches!(
+            refiner.refine_pcm_for_segment("seg-000002", &pcm, "", &cancel).await,
+            CloudRefineResult::Fallback { .. }
+        ));
+        assert!(!refiner.is_paused(), "ModelInferenceError must never pause");
+        assert!(matches!(
+            refiner.refine_pcm_for_segment("seg-000003", &pcm, "", &cancel).await,
+            CloudRefineResult::Fallback { .. }
+        ));
+        assert!(
+            !refiner.is_paused(),
+            "mid-session base64 decode 400 after prior HTTP 200 must never pause"
+        );
+        assert!(matches!(
+            refiner.refine_pcm_for_segment("seg-000004", &pcm, "", &cancel).await,
+            CloudRefineResult::Ok { text, .. } if text == "第四句仍然正常"
+        ));
+        assert_eq!(hits.load(Ordering::SeqCst), 4);
+        stop_srv.cancel();
     }
 }

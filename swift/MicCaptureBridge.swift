@@ -16,6 +16,17 @@ private let kMeetingRTScratchFrameCapacity: Int = 8192
 /// the 3-condition Process Tap TCC silent-zero detector.
 private let kNearNoiseFloorMeanSq: Float = 3.1622777e-6
 
+/// Per-channel mean-square below which a capture channel counts as silent (~-90 dBFS).
+/// Averaging a dead channel into a live one costs a free -6 dB (stereo) / -12 dB (4 ch) of SNR.
+private let kSilentChannelMeanSq: Float = 1e-9
+
+/// Inter-channel correlation below which in-phase downmixing would comb-filter the talker
+/// (off-axis / anti-phase capsule pair): keep only the louder channel instead of summing.
+private let kAntiPhaseRhoThreshold: Float = -0.5
+
+/// Upper bound of channels tracked by the zero-allocation `UInt64` active-channel bitmask.
+private let kMaxTrackedChannels: Int = 64
+
 /// Maximum accepted skew between `inInputTime.mHostTime` and `inNow.mHostTime` (±500 ms).
 /// Clockless/idle tap aggregates (Clock Domain 0) returning 0, frozen, or wildly offset
 /// timestamps fall back cleanly to `inNow.mHostTime` / `AudioGetCurrentHostTime()`.
@@ -341,6 +352,373 @@ private nonisolated func micDecodeSample(
     }
 }
 
+/// Sum of squares of one channel inside an interleaved or planar stream (zero allocation).
+@inline(__always)
+private nonisolated func micChannelSumSq(
+    _ src: UnsafeRawPointer,
+    firstByteOffset: Int,
+    stride: Int,
+    frames: Int,
+    encoding: MicSampleEncoding
+) -> Float {
+    var acc: Float = 0.0
+    var off = firstByteOffset
+    for _ in 0..<frames {
+        let s = micDecodeSample(src, byteOffset: off, encoding: encoding)
+        acc += s * s
+        off += stride
+    }
+    return acc
+}
+
+/// Cross-correlation numerator of two channel streams (zero allocation).
+@inline(__always)
+private nonisolated func micChannelDot(
+    _ srcA: UnsafeRawPointer,
+    firstByteOffsetA: Int,
+    strideA: Int,
+    _ srcB: UnsafeRawPointer,
+    firstByteOffsetB: Int,
+    strideB: Int,
+    frames: Int,
+    encoding: MicSampleEncoding
+) -> Float {
+    var acc: Float = 0.0
+    var offA = firstByteOffsetA
+    var offB = firstByteOffsetB
+    for _ in 0..<frames {
+        let a = micDecodeSample(srcA, byteOffset: offA, encoding: encoding)
+        let b = micDecodeSample(srcB, byteOffset: offB, encoding: encoding)
+        acc += a * b
+        offA += strideA
+        offB += strideB
+    }
+    return acc
+}
+
+/// Normalized inter-channel correlation with a zero-denominator guard.
+@inline(__always)
+private nonisolated func micChannelCorrelation(
+    _ sumSqA: Float,
+    _ sumSqB: Float,
+    _ dot: Float
+) -> Float {
+    let denom = (sumSqA * sumSqB).squareRoot()
+    return denom > 1e-12 ? dot / denom : 0.0
+}
+
+/// Map a global channel index onto `(buffer, local channel)` inside a multi-buffer ABL.
+@inline(__always)
+private nonisolated func micLocateChannel(
+    _ buffers: UnsafePointer<AudioBuffer>,
+    _ bufCount: Int,
+    globalIndex: Int
+) -> (bufferIndex: Int, localChannel: Int) {
+    var remaining = globalIndex
+    for b in 0..<bufCount {
+        let buf = buffers[b]
+        guard buf.mData != nil else { continue }
+        let ch = max(1, Int(buf.mNumberChannels))
+        if remaining < ch {
+            return (b, remaining)
+        }
+        remaining -= ch
+    }
+    return (-1, 0)
+}
+
+/// Silence-aware downmix of an interleaved multi-channel (`>= 2 ch`) buffer into `scratch`.
+///
+/// - exactly 2 channels: never average in a silent capsule (that would just lose 6 dB), and fall
+///   back to the louder channel when both capsules carry anti-phase content (`rho < -0.5`);
+/// - 3..64 channels: average ONLY the channels above `kSilentChannelMeanSq` (64-bit mask), with
+///   the same anti-phase guard when exactly two channels are active.
+///
+/// Returns the sum of squares of the written mono frame. Zero allocation, zero ARC, zero locks.
+@inline(__always)
+private nonisolated func micDownmixInterleavedChannels(
+    _ src: UnsafeRawPointer,
+    channels: Int,
+    firstFrame: Int,
+    frames: Int,
+    bytesPerSample: Int,
+    encoding: MicSampleEncoding,
+    scratch: UnsafeMutablePointer<Float>
+) -> Float {
+    let frameStride = channels * bytesPerSample
+    let base = firstFrame * frameStride
+    let invFrames = 1.0 / Float(max(frames, 1))
+
+    if channels == 2 {
+        var sum0: Float = 0.0
+        var sum1: Float = 0.0
+        var dot: Float = 0.0
+        var off = base
+        for _ in 0..<frames {
+            let s0 = micDecodeSample(src, byteOffset: off, encoding: encoding)
+            let s1 = micDecodeSample(src, byteOffset: off + bytesPerSample, encoding: encoding)
+            sum0 += s0 * s0
+            sum1 += s1 * s1
+            dot += s0 * s1
+            off += frameStride
+        }
+
+        let active0 = (sum0 * invFrames) >= kSilentChannelMeanSq
+        let active1 = (sum1 * invFrames) >= kSilentChannelMeanSq
+        // 0 -> 0.5 * (l + r), 1 -> channel 0 only, 2 -> channel 1 only.
+        var mode = 0
+        if active0 && !active1 {
+            mode = 1
+        } else if active1 && !active0 {
+            mode = 2
+        } else if active0 && active1
+            && micChannelCorrelation(sum0, sum1, dot) < kAntiPhaseRhoThreshold
+        {
+            mode = sum0 >= sum1 ? 1 : 2
+        }
+
+        var sumSq: Float = 0.0
+        off = base
+        for i in 0..<frames {
+            let s0 = micDecodeSample(src, byteOffset: off, encoding: encoding)
+            let s1 = micDecodeSample(src, byteOffset: off + bytesPerSample, encoding: encoding)
+            let s: Float
+            if mode == 1 {
+                s = s0
+            } else if mode == 2 {
+                s = s1
+            } else {
+                s = 0.5 * (s0 + s1)
+            }
+            scratch[i] = s
+            sumSq += s * s
+            off += frameStride
+        }
+        return sumSq
+    }
+
+    // 3..64 channels: per-channel energy pass with a zero-allocation active mask.
+    var activeMask: UInt64 = 0
+    var activeCount = 0
+    var lowerActive = 0
+    var higherActive = 0
+    var lowerSumSq: Float = 0.0
+    var higherSumSq: Float = 0.0
+    let tracked = min(channels, kMaxTrackedChannels)
+    for c in 0..<tracked {
+        let sumSqC = micChannelSumSq(
+            src,
+            firstByteOffset: base + c * bytesPerSample,
+            stride: frameStride,
+            frames: frames,
+            encoding: encoding
+        )
+        if (sumSqC * invFrames) >= kSilentChannelMeanSq {
+            activeMask |= (UInt64(1) << UInt64(c))
+            activeCount += 1
+            if activeCount == 1 {
+                lowerActive = c
+                lowerSumSq = sumSqC
+            } else if activeCount == 2 {
+                higherActive = c
+                higherSumSq = sumSqC
+            }
+        }
+    }
+
+    // Exactly two live capsules: anti-phase material must not be summed (comb filtering).
+    var singleChannel = -1
+    if activeCount == 2 {
+        let dot = micChannelDot(
+            src,
+            firstByteOffsetA: base + lowerActive * bytesPerSample,
+            strideA: frameStride,
+            src,
+            firstByteOffsetB: base + higherActive * bytesPerSample,
+            strideB: frameStride,
+            frames: frames,
+            encoding: encoding
+        )
+        if micChannelCorrelation(lowerSumSq, higherSumSq, dot) < kAntiPhaseRhoThreshold {
+            singleChannel = lowerSumSq >= higherSumSq ? lowerActive : higherActive
+        }
+    }
+
+    let averageActive = activeCount > 0 && singleChannel < 0
+    let invActive = activeCount > 0 ? 1.0 / Float(activeCount) : 0.0
+    let invAll = 1.0 / Float(max(tracked, 1))
+    var sumSq: Float = 0.0
+    var rowByte = base
+    for i in 0..<frames {
+        let s: Float
+        if singleChannel >= 0 {
+            s = micDecodeSample(
+                src,
+                byteOffset: rowByte + singleChannel * bytesPerSample,
+                encoding: encoding
+            )
+        } else {
+            var acc: Float = 0.0
+            var off = rowByte
+            for c in 0..<tracked {
+                if !averageActive || (activeMask & (UInt64(1) << UInt64(c))) != 0 {
+                    acc += micDecodeSample(src, byteOffset: off, encoding: encoding)
+                }
+                off += bytesPerSample
+            }
+            s = acc * (averageActive ? invActive : invAll)
+        }
+        scratch[i] = s
+        sumSq += s * s
+        rowByte += frameStride
+    }
+    return sumSq
+}
+
+/// Silence-aware downmix of a multi-buffer (planar or multi-stream) ABL into `scratch`.
+///
+/// Channels are indexed globally across buffers (buffers without `mData` are ignored, exactly like
+/// the frame-availability pass above). Only channels above `kSilentChannelMeanSq` are averaged, and
+/// an anti-phase pair (`rho < -0.5`) collapses to its louder channel.
+///
+/// Returns the sum of squares of the written mono frame. Zero allocation, zero ARC, zero locks.
+@inline(__always)
+private nonisolated func micDownmixMultiBufferChannels(
+    _ buffers: UnsafePointer<AudioBuffer>,
+    _ bufCount: Int,
+    firstFrame: Int,
+    frames: Int,
+    bytesPerSample: Int,
+    encoding: MicSampleEncoding,
+    scratch: UnsafeMutablePointer<Float>
+) -> Float {
+    let invFrames = 1.0 / Float(max(frames, 1))
+
+    // Pass 1: per-global-channel energy with a zero-allocation active mask.
+    var activeMask: UInt64 = 0
+    var activeCount = 0
+    var lowerActive = 0
+    var higherActive = 0
+    var lowerSumSq: Float = 0.0
+    var higherSumSq: Float = 0.0
+    var totalChannels = 0
+    for b in 0..<bufCount {
+        let buf = buffers[b]
+        guard let rawBase = buf.mData else { continue }
+        let src = UnsafeRawPointer(rawBase)
+        let ch = max(1, Int(buf.mNumberChannels))
+        let frameStride = ch * bytesPerSample
+        let base = firstFrame * frameStride
+        for c in 0..<ch {
+            let globalIndex = totalChannels + c
+            if globalIndex >= kMaxTrackedChannels {
+                continue
+            }
+            let sumSqC = micChannelSumSq(
+                src,
+                firstByteOffset: base + c * bytesPerSample,
+                stride: frameStride,
+                frames: frames,
+                encoding: encoding
+            )
+            if (sumSqC * invFrames) >= kSilentChannelMeanSq {
+                activeMask |= (UInt64(1) << UInt64(globalIndex))
+                activeCount += 1
+                if activeCount == 1 {
+                    lowerActive = globalIndex
+                    lowerSumSq = sumSqC
+                } else if activeCount == 2 {
+                    higherActive = globalIndex
+                    higherSumSq = sumSqC
+                }
+            }
+        }
+        totalChannels += ch
+    }
+
+    // Exactly two live capsules: anti-phase material must not be summed (comb filtering).
+    var singleChannel = -1
+    if activeCount == 2 {
+        let locA = micLocateChannel(buffers, bufCount, globalIndex: lowerActive)
+        let locB = micLocateChannel(buffers, bufCount, globalIndex: higherActive)
+        if locA.bufferIndex >= 0 && locB.bufferIndex >= 0,
+            let rawA = buffers[locA.bufferIndex].mData,
+            let rawB = buffers[locB.bufferIndex].mData
+        {
+            let strideA = max(1, Int(buffers[locA.bufferIndex].mNumberChannels)) * bytesPerSample
+            let strideB = max(1, Int(buffers[locB.bufferIndex].mNumberChannels)) * bytesPerSample
+            let dot = micChannelDot(
+                UnsafeRawPointer(rawA),
+                firstByteOffsetA: firstFrame * strideA + locA.localChannel * bytesPerSample,
+                strideA: strideA,
+                UnsafeRawPointer(rawB),
+                firstByteOffsetB: firstFrame * strideB + locB.localChannel * bytesPerSample,
+                strideB: strideB,
+                frames: frames,
+                encoding: encoding
+            )
+            if micChannelCorrelation(lowerSumSq, higherSumSq, dot) < kAntiPhaseRhoThreshold {
+                singleChannel = lowerSumSq >= higherSumSq ? lowerActive : higherActive
+            }
+        }
+    }
+
+    // Fast exit: a single surviving capsule is copied straight through (no averaging, no loss).
+    if singleChannel >= 0 {
+        let loc = micLocateChannel(buffers, bufCount, globalIndex: singleChannel)
+        if loc.bufferIndex >= 0, let raw = buffers[loc.bufferIndex].mData {
+            let src = UnsafeRawPointer(raw)
+            let stride = max(1, Int(buffers[loc.bufferIndex].mNumberChannels)) * bytesPerSample
+            var off = firstFrame * stride + loc.localChannel * bytesPerSample
+            var sumSq: Float = 0.0
+            for i in 0..<frames {
+                let s = micDecodeSample(src, byteOffset: off, encoding: encoding)
+                scratch[i] = s
+                sumSq += s * s
+                off += stride
+            }
+            return sumSq
+        }
+    }
+
+    // Pass 2: average ONLY the active channels (or every channel when none is above the floor).
+    let averageActive = activeCount > 0
+    let invActive = activeCount > 0 ? 1.0 / Float(activeCount) : 0.0
+    let invAll = 1.0 / Float(max(totalChannels, 1))
+    var sumSq: Float = 0.0
+    for i in 0..<frames {
+        var acc: Float = 0.0
+        var globalIndex = 0
+        for b in 0..<bufCount {
+            let buf = buffers[b]
+            guard let rawBase = buf.mData else { continue }
+            let src = UnsafeRawPointer(rawBase)
+            let ch = max(1, Int(buf.mNumberChannels))
+            let frameStride = ch * bytesPerSample
+            var off = (firstFrame + i) * frameStride
+            for _ in 0..<ch {
+                let include: Bool
+                if !averageActive {
+                    include = true
+                } else if globalIndex < kMaxTrackedChannels {
+                    include = (activeMask & (UInt64(1) << UInt64(globalIndex))) != 0
+                } else {
+                    include = false
+                }
+                if include {
+                    acc += micDecodeSample(src, byteOffset: off, encoding: encoding)
+                }
+                off += bytesPerSample
+                globalIndex += 1
+            }
+        }
+        let s = acc * (averageActive ? invActive : invAll)
+        scratch[i] = s
+        sumSq += s * s
+    }
+    return sumSq
+}
+
 @inline(__always)
 private nonisolated func micExtractTimestamp(
     inputTime: UnsafePointer<AudioTimeStamp>,
@@ -434,7 +812,6 @@ private nonisolated func nearPhysicalMicIOProc(
     let scratch = ctx.monoScratch
     let capacity = ctx.scratchCapacity
     let enc = ctx.encoding
-    let invTotalCh: Float = 1.0 / Float(totalChannels)
     let srDouble = Double(max(1, ctx.sampleRate))
 
     var frameOffset = 0
@@ -461,56 +838,29 @@ private nonisolated func nearPhysicalMicIOProc(
                     sumSq += s * s
                 }
             } else {
-                let src = UnsafeRawPointer(rawBase)
-                let frameStride = ch * bps
-                let invCh = 1.0 / Float(ch)
-                var rowByte = frameOffset * frameStride
-                for i in 0..<chunkFrames {
-                    var acc: Float = 0.0
-                    var off = rowByte
-                    for _ in 0..<ch {
-                        acc += micDecodeSample(src, byteOffset: off, encoding: enc)
-                        off += bps
-                    }
-                    let s = acc * invCh
-                    scratch[i] = s
-                    sumSq += s * s
-                    rowByte += frameStride
-                }
+                // Interleaved multi-channel (>= 2 ch): never fold a silent capsule into the mix,
+                // and never sum anti-phase capsules (off-axis comb filtering).
+                sumSq = micDownmixInterleavedChannels(
+                    UnsafeRawPointer(rawBase),
+                    channels: ch,
+                    firstFrame: frameOffset,
+                    frames: chunkFrames,
+                    bytesPerSample: bps,
+                    encoding: enc,
+                    scratch: scratch
+                )
             }
         } else {
-            // Multi-buffer (planar or multi-stream): accumulate and downmix across all active channels.
-            for i in 0..<chunkFrames {
-                scratch[i] = 0.0
-            }
-            for b in 0..<bufCount {
-                let buf = buffers[b]
-                guard let rawBase = buf.mData else { continue }
-                let src = UnsafeRawPointer(rawBase)
-                let ch = max(1, Int(buf.mNumberChannels))
-                if ch == 1 && enc == .float32LE {
-                    let baseByte = frameOffset * 4
-                    for i in 0..<chunkFrames {
-                        scratch[i] += micClampUnit(src.loadUnaligned(fromByteOffset: baseByte + i * 4, as: Float.self))
-                    }
-                } else {
-                    let frameStride = ch * bps
-                    var rowByte = frameOffset * frameStride
-                    for i in 0..<chunkFrames {
-                        var off = rowByte
-                        for _ in 0..<ch {
-                            scratch[i] += micDecodeSample(src, byteOffset: off, encoding: enc)
-                            off += bps
-                        }
-                        rowByte += frameStride
-                    }
-                }
-            }
-            for i in 0..<chunkFrames {
-                let s = scratch[i] * invTotalCh
-                scratch[i] = s
-                sumSq += s * s
-            }
+            // Multi-buffer (planar or multi-stream): silence-aware / anti-phase-aware downmix.
+            sumSq = micDownmixMultiBufferChannels(
+                buffers,
+                bufCount,
+                firstFrame: frameOffset,
+                frames: chunkFrames,
+                bytesPerSample: bps,
+                encoding: enc,
+                scratch: scratch
+            )
         }
 
         let chunkHostNs: UInt64

@@ -15,7 +15,8 @@ use rubato::{
     Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction,
 };
 use sonora::config::{
-    EchoCanceller, HighPassFilter, MaxProcessingRate, Pipeline, TransparentModeType,
+    AdaptiveDigital, EchoCanceller, FixedDigital, GainController2, HighPassFilter,
+    MaxProcessingRate, NoiseSuppression, NoiseSuppressionLevel, Pipeline, TransparentModeType,
 };
 use sonora::{AudioProcessing, Config, StreamConfig};
 
@@ -110,6 +111,11 @@ impl SonoraAec3 {
         // WebRTC AEC3's 2-second stereo content detector re-initialization (which resets
         // delay and adaptation). `TransparentModeType::Hmm` replaces the 6-second Legacy
         // counter so non-echo scenarios recover rapidly without crushing near-end speech.
+        //
+        // Processing order is `HPF -> AEC3 -> NS -> AGC2`: far-field conference speech arrives at
+        // -45..-60 dBFS, so moderate noise suppression followed by AGC2's RNN-VAD-gated adaptive
+        // digital gain (max +28 dB, rate-limited to 5 dB/s) lifts the talker without pumping the
+        // stationary room noise floor (`max_output_noise_level_dbfs = -50 dBFS`).
         let config = Config {
             pipeline: Pipeline {
                 maximum_internal_processing_rate: MaxProcessingRate::Rate48kHz,
@@ -121,6 +127,21 @@ impl SonoraAec3 {
             echo_canceller: Some(EchoCanceller {
                 enforce_high_pass_filtering: true,
                 transparent_mode: TransparentModeType::Hmm,
+            }),
+            noise_suppression: Some(NoiseSuppression {
+                level: NoiseSuppressionLevel::Moderate,
+                analyze_linear_aec_output_when_available: false,
+            }),
+            gain_controller2: Some(GainController2 {
+                input_volume_controller: false,
+                adaptive_digital: Some(AdaptiveDigital {
+                    headroom_db: 5.0,
+                    max_gain_db: 28.0,
+                    initial_gain_db: 12.0,
+                    max_gain_change_db_per_second: 5.0,
+                    max_output_noise_level_dbfs: -50.0,
+                }),
+                fixed_digital: FixedDigital { gain_db: 0.0 },
             }),
             ..Default::default()
         };
@@ -180,9 +201,7 @@ impl SonoraAec3 {
             return;
         }
 
-        let residual_low = stats
-            .residual_echo_likelihood
-            .is_none_or(|r| r < 0.45);
+        let residual_low = stats.residual_echo_likelihood.is_none_or(|r| r < 0.45);
         if residual_low {
             self.low_residual_streak = self.low_residual_streak.saturating_add(1);
         } else {
@@ -198,8 +217,7 @@ impl SonoraAec3 {
         if let Some(erle) = stats.echo_return_loss_enhancement {
             // Primary convergence proof: real linear filter adaptation (ERLE >= 4 dB or locked ERL)
             // with low residual echo after >= 250 ms of active render.
-            if self.active_far_frames >= 25
-                && (erle >= 4.0 || (filter_erl_locked && residual_low))
+            if self.active_far_frames >= 25 && (erle >= 4.0 || (filter_erl_locked && residual_low))
             {
                 self.converged = true;
                 return;
@@ -438,7 +456,8 @@ impl LatencySeqLock {
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let s = self.seq.load(Ordering::Relaxed);
         self.seq.store(s.wrapping_add(1), Ordering::Release);
-        self.out_total_ns.store(snap.out_total_ns, Ordering::Relaxed);
+        self.out_total_ns
+            .store(snap.out_total_ns, Ordering::Relaxed);
         self.in_total_ns.store(snap.in_total_ns, Ordering::Relaxed);
         self.near_sr.store(snap.near_sr, Ordering::Relaxed);
         self.far_sr.store(snap.far_sr, Ordering::Relaxed);
@@ -990,7 +1009,11 @@ fn bessel_i0(x: f64) -> f64 {
 }
 
 /// Design a normalized linear-phase Kaiser-windowed sinc low-pass FIR filter.
-fn design_kaiser_lowpass<const N: usize>(cutoff_hz: f64, sample_rate_hz: f64, beta: f64) -> [f32; N] {
+fn design_kaiser_lowpass<const N: usize>(
+    cutoff_hz: f64,
+    sample_rate_hz: f64,
+    beta: f64,
+) -> [f32; N] {
     let mut coeffs = [0.0f64; N];
     let half = (N - 1) as f64 * 0.5;
     let fc = cutoff_hz / sample_rate_hz;
@@ -1237,19 +1260,16 @@ fn make_sinc_resampler(
         oversampling_factor: 128,
         window: WindowFunction::BlackmanHarris2,
     };
-    let resampler = match SincFixedIn::<f32>::new(
-        ratio,
-        RUBATO_MAX_REL_RATIO,
-        params,
-        chunk_size,
-        channels,
-    ) {
-        Ok(r) => r,
-        Err(err) => {
-            eprintln!("stenel-mic-dsp: SincFixedIn init failed for sr={sr} ch={channels}: {err}");
-            return None;
-        }
-    };
+    let resampler =
+        match SincFixedIn::<f32>::new(ratio, RUBATO_MAX_REL_RATIO, params, chunk_size, channels) {
+            Ok(r) => r,
+            Err(err) => {
+                eprintln!(
+                    "stenel-mic-dsp: SincFixedIn init failed for sr={sr} ch={channels}: {err}"
+                );
+                return None;
+            }
+        };
     let out_buf = resampler.output_buffer_allocate(true);
     Some((resampler, out_buf, chunk_size))
 }
@@ -1408,8 +1428,10 @@ impl NearPipeline {
     #[inline]
     fn group_delay_ns(&self) -> i64 {
         match &self.resampler {
-            Some(r) => (((r.output_delay() + self.startup_pad) as f64) * 1e9
-                / INTERNAL_SAMPLE_RATE as f64) as i64,
+            Some(r) => {
+                (((r.output_delay() + self.startup_pad) as f64) * 1e9 / INTERNAL_SAMPLE_RATE as f64)
+                    as i64
+            }
             None => 0,
         }
     }
@@ -1603,8 +1625,10 @@ impl FarPipeline {
     #[inline]
     fn group_delay_ns(&self) -> i64 {
         match &self.resampler {
-            Some(r) => (((r.output_delay() + self.startup_pad) as f64) * 1e9
-                / INTERNAL_SAMPLE_RATE as f64) as i64,
+            Some(r) => {
+                (((r.output_delay() + self.startup_pad) as f64) * 1e9 / INTERNAL_SAMPLE_RATE as f64)
+                    as i64
+            }
             None => 0,
         }
     }
@@ -1635,7 +1659,8 @@ impl FarPipeline {
 
         // Stage 1 (coarse): ratio from hardware (mHostTime, mSampleTime) rates.
         let far_rate = self.clock_tracker.rate_ratio().max(0.99);
-        let coarse_ratio = (near_rate_ratio / far_rate).clamp(1.0 - MAX_PLL_REL_DELTA, 1.0 + MAX_PLL_REL_DELTA);
+        let coarse_ratio =
+            (near_rate_ratio / far_rate).clamp(1.0 - MAX_PLL_REL_DELTA, 1.0 + MAX_PLL_REL_DELTA);
 
         // Stage 2 (fine): low-bandwidth PI controller around target midpoint (50 ms).
         // Real quartz crystal drift is 20-50 ppm; keep fine slew tightly bounded (<= ±30 ppm)
@@ -2296,8 +2321,7 @@ impl<A: AecProcessor> DspCore<A> {
                         self.consecutive_far_underruns.saturating_add(1);
                     let had_recent_far = self.has_recent_far_activity();
                     self.far_active_hold_rem = self.far_active_hold_rem.saturating_sub(1);
-                    self.far_active_recent_frames =
-                        self.far_active_recent_frames.saturating_sub(1);
+                    self.far_active_recent_frames = self.far_active_recent_frames.saturating_sub(1);
                     if self.far_had_data {
                         if had_recent_far {
                             // Genuine active->underrun transition during speaker playback:
@@ -2505,7 +2529,8 @@ impl<A: AecProcessor> DspCore<A> {
         } else {
             let fallback_ns = hw_total_i128
                 .saturating_add(i128::from(d_near) - i128::from(d_far))
-                .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+                .clamp(i128::from(i64::MIN), i128::from(i64::MAX))
+                as i64;
             fallback_ns as f64 / 1_000_000.0 + absorb_frames as f64 * 10.0
         };
         let delay_ms = effective_ms.round().clamp(0.0, 500.0) as i32;
@@ -2659,15 +2684,16 @@ impl DspThreadHandle {
         let stop_flag = Arc::clone(&stop_mode);
         let shared = Arc::clone(&consumers.shared);
 
-        let initial_latencies = consumers
-            .shared
-            .latencies
-            .try_read()
-            .unwrap_or_else(|| LatencySnapshot {
-                near_sr: INTERNAL_SAMPLE_RATE,
-                far_sr: INTERNAL_SAMPLE_RATE,
-                ..Default::default()
-            });
+        let initial_latencies =
+            consumers
+                .shared
+                .latencies
+                .try_read()
+                .unwrap_or_else(|| LatencySnapshot {
+                    near_sr: INTERNAL_SAMPLE_RATE,
+                    far_sr: INTERNAL_SAMPLE_RATE,
+                    ..Default::default()
+                });
 
         let join = thread::Builder::new()
             .name("st-mic-dsp".to_string())
@@ -2702,15 +2728,11 @@ impl DspThreadHandle {
                         >= METRICS_PERIODIC_LOG_INTERVAL
                         && snap.has_fault_delta(&last_logged_snap);
                     let critical_due = snap.has_critical_fault_delta(&last_logged_snap)
-                        && last_critical_log.is_none_or(|t| {
-                            now.duration_since(t) >= METRICS_CRITICAL_LOG_INTERVAL
-                        });
+                        && last_critical_log
+                            .is_none_or(|t| now.duration_since(t) >= METRICS_CRITICAL_LOG_INTERVAL);
                     if periodic_due || critical_due {
                         let tag = if critical_due { "anomaly" } else { "periodic" };
-                        eprintln!(
-                            "stenel-mic-dsp: metrics({tag}) {}",
-                            snap.format_summary()
-                        );
+                        eprintln!("stenel-mic-dsp: metrics({tag}) {}", snap.format_summary());
                         last_logged_snap = snap;
                         last_periodic_log = now;
                         if critical_due {
@@ -2828,6 +2850,106 @@ mod tests {
         assert!(near.iter().all(|s| s.is_finite()));
     }
 
+    /// Wave A1 acoustic contract: `NoiseSuppression (Moderate)` + `GainController2 (AGC2
+    /// AdaptiveDigital)` must lift far-field conference speech (`-48 dBFS` RMS at the capsule)
+    /// into a healthy level for Paraformer, while a stationary `-65 dBFS` room noise floor must
+    /// NOT be pumped up into the speech band (no audible "breathing"/pumping during silence).
+    #[test]
+    fn sonora_ns_and_agc2_boosts_far_field_speech_without_pumping_noise_floor() {
+        const SECONDS: usize = 3;
+        const FRAMES: usize = SECONDS * 100;
+        const SAMPLES: usize = FRAMES * INTERNAL_FRAME_SAMPLES;
+
+        // Synthetic far-field talker: gliding 200 Hz pitch with five formant harmonics, 4 Hz
+        // syllabic amplitude modulation and ~450 ms inter-phrase pauses at 1 Hz cadence.
+        let mut speech = vec![0.0f32; SAMPLES];
+        for (i, slot) in speech.iter_mut().enumerate() {
+            let t = i as f32 / INTERNAL_SAMPLE_RATE as f32;
+            let f0 = 200.0 + 30.0 * (2.0 * PI * 0.9 * t).sin();
+            let harmonics = (2.0 * PI * f0 * t).sin()
+                + 0.60 * (2.0 * PI * 2.0 * f0 * t + 0.4).sin()
+                + 0.35 * (2.0 * PI * 3.0 * f0 * t + 1.1).sin()
+                + 0.20 * (2.0 * PI * 5.0 * f0 * t + 2.2).sin()
+                + 0.12 * (2.0 * PI * 8.0 * f0 * t + 2.7).sin();
+            let syllable = 0.55 + 0.45 * (2.0 * PI * 4.0 * t).sin();
+            let voiced = (2.0 * PI * 1.0 * t).sin() > -0.15;
+            *slot = if voiced { syllable * harmonics } else { 0.0 };
+        }
+        // Calibrate exactly to -48 dBFS RMS (typical 1.5-4 m conference far field).
+        let target_speech_rms = 10f64.powf(-48.0 / 20.0) as f32;
+        let scale = target_speech_rms / rms_energy(&speech) as f32;
+        for sample in speech.iter_mut() {
+            *sample *= scale;
+        }
+
+        let mut aec = SonoraAec3::new();
+        let mut block = [0.0f32; INTERNAL_FRAME_SAMPLES];
+        let mut speech_out = Vec::with_capacity(SAMPLES);
+        for frame in 0..FRAMES {
+            let off = frame * INTERNAL_FRAME_SAMPLES;
+            block.copy_from_slice(&speech[off..off + INTERNAL_FRAME_SAMPLES]);
+            // Zero far-end echo: this talker is the only acoustic source.
+            aec.process_capture_mono_48k(&mut block);
+            speech_out.extend_from_slice(&block);
+        }
+
+        // Steady state = final second (AGC2 initial gain applies from frame 0, ramping after).
+        let steady_start = SAMPLES - 48_000;
+        let in_rms = rms_energy(&speech[steady_start..]);
+        let out_rms = rms_energy(&speech_out[steady_start..]);
+        let gain_db = 20.0 * (out_rms / in_rms.max(1e-12)).log10();
+        let out_dbfs = 20.0 * out_rms.max(1e-12).log10();
+        let peak = speech_out[steady_start..]
+            .iter()
+            .fold(0.0f32, |acc, s| acc.max(s.abs()));
+        let in_dbfs = 20.0 * in_rms.max(1e-12).log10();
+        eprintln!(
+            "NS+AGC2 far-field speech: in={in_dbfs:.2} dBFS, out={out_dbfs:.2} dBFS, gain={gain_db:.2} dB, peak={peak:.4}"
+        );
+        assert!(
+            gain_db >= 8.0,
+            "far-field speech must be boosted by >= +8 dB, got {gain_db:.2} dB"
+        );
+        assert!(
+            out_dbfs > -36.0,
+            "boosted far-field speech must land above -36 dBFS, got {out_dbfs:.2} dBFS"
+        );
+        assert!(
+            peak < 0.99,
+            "far-field speech boost must never clip, got peak={peak:.4}"
+        );
+
+        // Stationary broadband room noise floor at -65 dBFS RMS (quiet office / meeting room).
+        let mut rng = Rng::new(0x5EED_1234_ABCD_9876);
+        let mut noise = vec![0.0f32; SAMPLES];
+        for sample in noise.iter_mut() {
+            *sample = rng.next_f32();
+        }
+        let scale = 10f64.powf(-65.0 / 20.0) as f32 / rms_energy(&noise) as f32;
+        for sample in noise.iter_mut() {
+            *sample *= scale;
+        }
+
+        let mut aec_noise = SonoraAec3::new();
+        let mut noise_out = Vec::with_capacity(SAMPLES);
+        for frame in 0..FRAMES {
+            let off = frame * INTERNAL_FRAME_SAMPLES;
+            block.copy_from_slice(&noise[off..off + INTERNAL_FRAME_SAMPLES]);
+            aec_noise.process_capture_mono_48k(&mut block);
+            noise_out.extend_from_slice(&block);
+        }
+
+        let noise_in_rms = rms_energy(&noise[steady_start..]);
+        let noise_out_rms = rms_energy(&noise_out[steady_start..]);
+        let noise_out_dbfs = 20.0 * noise_out_rms.max(1e-12).log10();
+        let noise_in_dbfs = 20.0 * noise_in_rms.max(1e-12).log10();
+        eprintln!("NS+AGC2 noise floor: in={noise_in_dbfs:.2} dBFS, out={noise_out_dbfs:.2} dBFS");
+        assert!(
+            noise_out_dbfs < -45.0,
+            "stationary noise floor must NOT be pumped above -45 dBFS, got {noise_out_dbfs:.2} dBFS"
+        );
+    }
+
     /// Test 1: Synthetic 48 kHz loudspeaker echo (25 ms acoustic delay + attenuation mixed into
     /// near-end mic) verifies > 10 dB ERLE suppression during far-only playback AND preservation
     /// of near-end human audio energy during double-talk.
@@ -2917,7 +3039,10 @@ mod tests {
         // stays well below capacity regardless of debug vs release CPU speed.
         let mut host_ns = 1_000_000_000u64;
         for f in 0..total_frames {
-            while (f as u64).saturating_sub(ingress.metrics().processed_frames.load(Ordering::Relaxed)) > 32 {
+            while (f as u64)
+                .saturating_sub(ingress.metrics().processed_frames.load(Ordering::Relaxed))
+                > 32
+            {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
             let off = f * INTERNAL_FRAME_SAMPLES;
@@ -2990,7 +3115,10 @@ mod tests {
             "AEC3 steady-state echo test: rms_in={p_in:.5}, rms_out={p_out:.5}, ERLE={erle_db:.2} dB, far_active={far_active_count}/{}, converged={converged_count}/{}, rel_ppm={}, resets={}, far_underruns={}",
             eval_end_f - eval_start_f,
             eval_end_f - eval_start_f,
-            ingress.metrics().last_far_rel_ratio_ppm.load(Ordering::Relaxed),
+            ingress
+                .metrics()
+                .last_far_rel_ratio_ppm
+                .load(Ordering::Relaxed),
             ingress.metrics().aec_resets.load(Ordering::Relaxed),
             ingress.metrics().far_underruns.load(Ordering::Relaxed),
         );
@@ -3029,12 +3157,21 @@ mod tests {
         let retention_ratio = dt_out_rms / audio_ref_rms.max(1e-9);
         eprintln!(
             "AEC3 metrics: rel_ppm={}, resets={}, far_underruns={}, eff_delay={}ms, raw_delay={}ms, absorb={}",
-            ingress.metrics().last_far_rel_ratio_ppm.load(Ordering::Relaxed),
+            ingress
+                .metrics()
+                .last_far_rel_ratio_ppm
+                .load(Ordering::Relaxed),
             ingress.metrics().aec_resets.load(Ordering::Relaxed),
             ingress.metrics().far_underruns.load(Ordering::Relaxed),
-            ingress.metrics().last_effective_delay_ms.load(Ordering::Relaxed),
+            ingress
+                .metrics()
+                .last_effective_delay_ms
+                .load(Ordering::Relaxed),
             ingress.metrics().last_raw_delay_ms.load(Ordering::Relaxed),
-            ingress.metrics().current_absorb_frames.load(Ordering::Relaxed),
+            ingress
+                .metrics()
+                .current_absorb_frames
+                .load(Ordering::Relaxed),
         );
         eprintln!(
             "AEC3 double-talk preservation: audio_ref_rms={audio_ref_rms:.5}, dt_out_rms={dt_out_rms:.5}, retention={retention_ratio:.2}, dt_vs_residual={:.2} dB",
@@ -3062,7 +3199,8 @@ mod tests {
                 let mut inp = [0.0f32; INTERNAL_FRAME_SAMPLES];
                 for i in 0..INTERNAL_FRAME_SAMPLES {
                     let n = f * INTERNAL_FRAME_SAMPLES + i;
-                    inp[i] = (2.0 * std::f64::consts::PI * freq_hz * n as f64 / 48_000.0).sin() as f32;
+                    inp[i] =
+                        (2.0 * std::f64::consts::PI * freq_hz * n as f64 / 48_000.0).sin() as f32;
                 }
                 let mut out = [0.0f32; OUTPUT_FRAME_SAMPLES];
                 ds.process_frame(&inp, &mut out);
@@ -3154,13 +3292,7 @@ mod tests {
                 let n = b * block_frames + i;
                 buf[i] = 0.25 * (2.0 * PI * 440.0 * n as f32 / 44_100.0).sin();
             }
-            assert!(ingress.push_near(
-                &buf,
-                host_ns,
-                (b * block_frames) as f64,
-                44_100,
-                1,
-            ));
+            assert!(ingress.push_near(&buf, host_ns, (b * block_frames) as f64, 44_100, 1,));
             host_ns += 10_000_000;
             if b % 10 == 9 {
                 std::thread::sleep(std::time::Duration::from_millis(2));
@@ -3232,8 +3364,14 @@ mod tests {
         assert!(frames.len() >= 50);
 
         let raw_ms = ingress.metrics().last_raw_delay_ms.load(Ordering::Relaxed);
-        let absorb_frames = ingress.metrics().current_absorb_frames.load(Ordering::Relaxed);
-        let eff_ms = ingress.metrics().last_effective_delay_ms.load(Ordering::Relaxed);
+        let absorb_frames = ingress
+            .metrics()
+            .current_absorb_frames
+            .load(Ordering::Relaxed);
+        let eff_ms = ingress
+            .metrics()
+            .last_effective_delay_ms
+            .load(Ordering::Relaxed);
         eprintln!(
             "Non-causal delay expansion: raw_delay={raw_ms} ms, absorb_frames={absorb_frames} ({} ms), effective_delay={eff_ms} ms",
             absorb_frames * 10
@@ -3360,8 +3498,14 @@ mod tests {
         let _consumers = dsp.drain_and_reclaim();
 
         let processed = ingress.metrics().processed_frames.load(Ordering::Relaxed);
-        let dropped = ingress.metrics().dropped_clean_frames.load(Ordering::Relaxed);
-        assert_eq!(processed, 30, "DSP thread must process all 30 frames without blocking");
+        let dropped = ingress
+            .metrics()
+            .dropped_clean_frames
+            .load(Ordering::Relaxed);
+        assert_eq!(
+            processed, 30,
+            "DSP thread must process all 30 frames without blocking"
+        );
         assert_eq!(
             dropped, 26,
             "expected exactly 30 - 4 = 26 dropped frames when D2 channel full, got {dropped}"
@@ -3438,7 +3582,10 @@ mod tests {
         let mut host_ns = 2_000_000_000u64;
 
         for f in 0..200 {
-            while (f as u64).saturating_sub(ingress.metrics().processed_frames.load(Ordering::Relaxed)) > 24 {
+            while (f as u64)
+                .saturating_sub(ingress.metrics().processed_frames.load(Ordering::Relaxed))
+                > 24
+            {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
             for i in 0..INTERNAL_FRAME_SAMPLES {
@@ -3471,7 +3618,10 @@ mod tests {
                     );
                 }
             } else if f == 170 {
-                ingress.metrics().far_overruns.fetch_add(1, Ordering::Relaxed);
+                ingress
+                    .metrics()
+                    .far_overruns
+                    .fetch_add(1, Ordering::Relaxed);
             }
 
             assert!(ingress.push_near(
@@ -3490,7 +3640,8 @@ mod tests {
         let snap = ingress.metrics().snapshot();
 
         assert_eq!(
-            snap.aec_resets, 0,
+            snap.aec_resets,
+            0,
             "silent far reference must NEVER trigger aec.reset(); metrics: {}",
             snap.format_summary()
         );
@@ -3513,8 +3664,11 @@ mod tests {
                 min_rms = r;
             }
         }
+        // `NoiseSuppression (Moderate)` deliberately attenuates a *stationary* 440 Hz tone (it is
+        // not speech), so the absolute floor is lower than the raw 0.25 sine (RMS 0.177) — a real
+        // 8.4 ms silence hole would collapse one frame to ~0.0 and still trip this guard.
         assert!(
-            min_rms > 0.10,
+            min_rms > 0.02,
             "detected silence hole or dip in near-end speech during silent far jitter: min_rms={min_rms:.5}"
         );
     }
@@ -3665,7 +3819,10 @@ mod tests {
         let mut host_ns = 10_000_000_000u64;
 
         for f in 0..150 {
-            while (f as u64).saturating_sub(ingress.metrics().processed_frames.load(Ordering::Relaxed)) > 24 {
+            while (f as u64)
+                .saturating_sub(ingress.metrics().processed_frames.load(Ordering::Relaxed))
+                > 24
+            {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
             for i in 0..INTERNAL_FRAME_SAMPLES {
@@ -3721,8 +3878,10 @@ mod tests {
             .iter()
             .map(|fr| rms_energy(&fr.pcm_16k_f32))
             .fold(f64::MAX, f64::min);
+        // NS (Moderate) + AGC2 reshape absolute levels (a stationary 440 Hz tone is suppressed as
+        // non-speech), so guard against near-zero (injected zero-frame / hole) frames instead.
         assert!(
-            min_rms > 0.10,
+            min_rms > 0.02,
             "zero-frame injection detected under idle tap timestamp anomalies: min_rms={min_rms:.5}"
         );
 
@@ -3747,14 +3906,24 @@ mod tests {
         let mut ts2 = 20_000_000_000u64;
         for f in 0..30 {
             let bad_ts = if f % 2 == 0 { 0 } else { ts2 - 3_000_000_000 };
-            assert!(ingress2.push_far(&active_far, &active_far, bad_ts, (f * 480) as f64, 48_000, 1));
+            assert!(ingress2.push_far(
+                &active_far,
+                &active_far,
+                bad_ts,
+                (f * 480) as f64,
+                48_000,
+                1
+            ));
             assert!(ingress2.push_near(&near, ts2, (f * 480) as f64, 48_000, 1));
             core2.ingest_available(&mut consumers2, &tx2);
             core2.process_ready_frames(&mut consumers2, &tx2);
             ts2 += 10_000_000;
         }
         assert_eq!(
-            ingress2.metrics().current_absorb_frames.load(Ordering::Relaxed),
+            ingress2
+                .metrics()
+                .current_absorb_frames
+                .load(Ordering::Relaxed),
             2,
             "out-of-window (>±500 ms or 0) t_far must be rejected even when far is active"
         );
@@ -3801,7 +3970,10 @@ mod tests {
             core.process_ready_frames(&mut consumers, &clean_tx);
             ts += 10_000_000;
         }
-        assert_eq!(core.absorb.len, 4, "4 tail frames should sit in absorb prior to reset");
+        assert_eq!(
+            core.absorb.len, 4,
+            "4 tail frames should sit in absorb prior to reset"
+        );
 
         // Trigger generation 2 topology reset via latency update.
         ingress.update_latencies(15_000_000, 10_000_000, 48_000, 48_000, 2);

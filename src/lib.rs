@@ -12,6 +12,7 @@ pub mod ipc;
 pub mod local_asr;
 pub mod mic;
 pub mod silero;
+pub mod smart_turn;
 
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
@@ -882,6 +883,8 @@ impl Orchestrator {
                                 credentials: creds,
                                 vad_model_path: vad_path,
                                 silero_model: (*silero_arc).clone(),
+                                gtcrn_model_path: assets.gtcrn,
+                                smart_turn_model_path: assets.smart_turn_model,
                                 paraformer_dir: assets.paraformer_dir,
                                 local_asr: self.local_asr.clone(),
                                 audio_config: self.config.mic_audio_config.clone(),

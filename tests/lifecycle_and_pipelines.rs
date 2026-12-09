@@ -1087,9 +1087,508 @@ async fn audio_progressive_rev101_rev102_and_zero_ms_stop_with_drain() {
     engine.shutdown();
 }
 
+/// Mock gateway variant returning a specific HTTP status for ASR requests (401 -> `asr_paused`).
+async fn spawn_mock_gateway_asr_status(
+    status: u16,
+    asr_body: &str,
+    llm_body: String,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let asr_body = asr_body.to_owned();
+
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let asr_b = asr_body.clone();
+            let llm_b = llm_body.clone();
+            tokio::spawn(async move {
+                let mut req_buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end;
+                loop {
+                    let Ok(n) = socket.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    req_buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = pos + 4;
+                        break;
+                    }
+                }
+                let header_str = String::from_utf8_lossy(&req_buf[..header_end]).into_owned();
+                let content_len: usize = header_str
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while req_buf.len() < header_end + content_len {
+                    let Ok(n) = socket.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    req_buf.extend_from_slice(&tmp[..n]);
+                }
+
+                let first_line = header_str.lines().next().unwrap_or("");
+                let body_str = String::from_utf8_lossy(&req_buf[header_end..]);
+
+                if first_line.starts_with("HEAD ") || first_line.starts_with("GET ") {
+                    let _ =
+                        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                    return;
+                }
+
+                let is_asr = body_str.contains("data:audio/") || body_str.contains("input_audio");
+                let (code, payload) = if is_asr {
+                    (status, asr_b)
+                } else {
+                    (
+                        200,
+                        serde_json::json!({ "choices": [{ "message": { "content": llm_b } }] })
+                            .to_string(),
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {code} STATUS\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    (base_url, handle)
+}
+
+/// Push real 16 kHz speech into the mic ingress, retrying while the bounded ingress channel is
+/// full so zero frames are ever dropped (then trailing silence so Silero Hangover closes the turn).
+async fn push_mic_speech(engine: &CoreEngine) {
+    let base = generate_test_speech_16k();
+    let mut full = base.clone();
+    full.extend_from_slice(&base);
+
+    let mut host_ns = 10_000_000u64;
+    let mut chunks = full.chunks(160).peekable();
+    let mut idx = 0usize;
+    while let Some(chunk) = chunks.next() {
+        let pts = (idx * 160) as f64;
+        let mut tries = 0;
+        while !engine
+            .ingress()
+            .mic
+            .push_near(chunk, host_ns, pts, 16_000, 1)
+        {
+            tries += 1;
+            if tries > 2_000 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        host_ns += 10_000_000;
+        idx += 1;
+        if idx % 16 == 15 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    // 1,500 ms of trailing silence: Silero Hangover (640 ms) closes the utterance.
+    let tail = vec![0.0f32; 160];
+    for _ in 0..150 {
+        let mut tries = 0;
+        while !engine
+            .ingress()
+            .mic
+            .push_near(&tail, host_ns, 0.0, 16_000, 1)
+        {
+            tries += 1;
+            if tries > 2_000 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        host_ns += 10_000_000;
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(400)).await;
+}
+
+/// Poll inbound events until `pred` matches or `timeout` elapses (mic pipeline segments close
+/// asynchronously; never rely on a fixed sleep).
+async fn wait_for_event<F>(
+    client: &mut TestClient,
+    timeout: Duration,
+    mut pred: F,
+) -> Vec<ServerEvent>
+where
+    F: FnMut(&ServerEvent) -> bool,
+{
+    let deadline = Instant::now() + timeout;
+    let mut events = Vec::new();
+    while Instant::now() < deadline {
+        match client.recv_event(Duration::from_millis(250)).await {
+            Some(ev) => {
+                let done = pred(&ev);
+                events.push(ev);
+                if done {
+                    break;
+                }
+            }
+            None => continue,
+        }
+    }
+    events
+}
+
+/// Mic hybrid pipeline: cloud ASR lands at `rev=101` immediately and every segment is closed by a
+/// `rev >= 102` D4 correction (progressive two-step writeback, never a dangling `seg-ov` overlay).
+#[tokio::test]
+async fn mic_progressive_two_step_writeback_rev101_then_rev102() {
+    let Some(models_dir) = test_models_dir_with_silero() else {
+        eprintln!("skipping test: silero_vad_16k.onnx not present");
+        return;
+    };
+    let Some(paraformer_dir) = ModelAssetPaths::resolve(Some(&models_dir), None).paraformer_dir
+    else {
+        eprintln!("skipping test: Paraformer INT8 model not present on machine");
+        return;
+    };
+
+    let llm_batch_reply = serde_json::json!({
+        "items": [{ "id": "seg-000001", "text": "我们今天测试麦克风流程。", "drop": false }]
+    })
+    .to_string();
+    let (mock_url, mock_task) = spawn_mock_gateway(
+        "我们今天测试麦克风流程".to_owned(),
+        Duration::from_millis(80),
+        llm_batch_reply,
+        Duration::from_millis(80),
+    )
+    .await;
+
+    let td = TempIpcDir::new("mic-e2e");
+    let mut cfg = CoreEngineConfig::new("0.1.0", None);
+    cfg.idle_exit_timeout = Some(Duration::from_secs(60));
+    cfg.default_models_dir = Some(models_dir);
+    cfg.credentials_override = Some(ResolvedCredentials {
+        asr_api_key: Some("test-key".into()),
+        asr_base_url: mock_url.clone(),
+        correction_api_key: Some("test-key".into()),
+        correction_api_base: mock_url,
+        matched_file: None,
+    });
+    cfg.local_asr_config = Some(LocalAsrConfig::new(paraformer_dir));
+    let engine = CoreEngine::new(cfg).unwrap();
+    let bridge = RecordingBridge::new();
+    let paths = engine
+        .start_ipc(
+            IpcPaths::from_socket_dir(&td.0).unwrap(),
+            bridge.clone(),
+            Arc::new(AtomicBool::new(true)),
+        )
+        .unwrap();
+
+    let mut client = TestClient::connect(&paths.socket_path).await;
+    let _ = client.recv_event(Duration::from_secs(1)).await.unwrap();
+
+    client
+        .send(&ClientCommand::StartSession {
+            session_id: "m-e2e".into(),
+            mode: SessionMode::Mic,
+            asr: StartAsrConfig {
+                model: "qwen-audio-3.0-asr-flash".into(),
+            },
+            corrector: StartCorrectorConfig {
+                model: Some("deepseek-v4.1-flash-1017".into()),
+            },
+            models_dir: None,
+            credentials_path: None,
+            initial_context: Vec::new(),
+            target_mode: TargetMode::GlobalExcludeSelf,
+            target_filter: TargetFilter::None,
+        })
+        .await;
+
+    let start_evs = client
+        .recv_until(Duration::from_secs(8), |e| {
+            matches!(
+                e,
+                ServerEvent::Status {
+                    state: SessionState::Recording,
+                    ..
+                }
+            )
+        })
+        .await;
+    assert!(start_evs.iter().any(|e| matches!(
+        e,
+        ServerEvent::Status {
+            mode: Some(SessionMode::Mic),
+            state: SessionState::Recording,
+            ..
+        }
+    )));
+    // Warm the Paraformer recognizer before pushing audio.
+    tokio::time::sleep(Duration::from_millis(900)).await;
+
+    push_mic_speech(&engine).await;
+
+    let live_evs = wait_for_event(&mut client, Duration::from_secs(20), |e| {
+        matches!(
+            e,
+            ServerEvent::UtteranceFinal { .. } | ServerEvent::Correction { .. }
+        )
+    })
+    .await;
+
+    client
+        .send(&ClientCommand::StopSession {
+            session_id: "m-e2e".into(),
+            drain_corrections: true,
+        })
+        .await;
+
+    let mut drain_evs = live_evs;
+    drain_evs.extend(
+        client
+            .recv_until(Duration::from_secs(15), |e| {
+                matches!(
+                    e,
+                    ServerEvent::Status {
+                        state: SessionState::Stopped,
+                        ..
+                    }
+                )
+            })
+            .await,
+    );
+    assert!(matches!(
+        drain_evs.last(),
+        Some(ServerEvent::Status {
+            state: SessionState::Stopped,
+            ..
+        })
+    ));
+
+    assert_eq!(bridge.mic_starts.load(Ordering::Acquire), 1);
+    assert!(
+        !drain_evs.iter().any(|e| matches!(
+            e,
+            ServerEvent::Error {
+                code,
+                fatal: true,
+                ..
+            } if code == error_code::ASR_PAUSED
+        )),
+        "asr_paused must never be fatal"
+    );
+
+    assert!(
+        drain_evs
+            .iter()
+            .any(|e| matches!(e, ServerEvent::UtteranceFinal { revision: 100, .. })),
+        "expected at least one mic UtteranceFinal (rev=100), got {drain_evs:?}"
+    );
+
+    // Two-step writeback invariant: any rev=101 (stage 1) must be closed by rev >= 102 (stage 2).
+    let mut stage1_segments: Vec<String> = Vec::new();
+    for ev in &drain_evs {
+        if let ServerEvent::Correction {
+            revision,
+            segment_id,
+            ..
+        } = ev
+        {
+            if *revision == 101 {
+                stage1_segments.push(segment_id.clone());
+            }
+        }
+    }
+    assert!(
+        stage1_segments.iter().any(|s| s == "seg-000001"),
+        "cloud ASR must land as rev=101 for seg-000001: {drain_evs:?}"
+    );
+    for seg in &stage1_segments {
+        assert!(
+            drain_evs.iter().any(|e| matches!(
+                e,
+                ServerEvent::Correction {
+                    revision,
+                    segment_id,
+                    ..
+                } if *revision >= 102 && segment_id == seg
+            )),
+            "stage-1 rev=101 for {seg} must be followed by a stage-2 rev>=102 correction: {drain_evs:?}"
+        );
+    }
+
+    mock_task.abort();
+    engine.shutdown();
+}
+
+/// Mic hybrid pipeline: a GLOBAL HTTP 401 must surface non-fatal `code = "asr_paused"` so Emacs can
+/// render `[MIC·ASR-OFF]` (a single-segment 400 must never do this - covered in `mic::asr`).
+#[tokio::test]
+async fn mic_global_401_emits_non_fatal_asr_paused() {
+    let Some(models_dir) = test_models_dir_with_silero() else {
+        eprintln!("skipping test: silero_vad_16k.onnx not present");
+        return;
+    };
+    let Some(paraformer_dir) = ModelAssetPaths::resolve(Some(&models_dir), None).paraformer_dir
+    else {
+        eprintln!("skipping test: Paraformer INT8 model not present on machine");
+        return;
+    };
+
+    let (mock_url, mock_task) = spawn_mock_gateway_asr_status(
+        401,
+        r#"{"code":"InvalidApiKey","message":"invalid api key"}"#,
+        "{}".to_owned(),
+    )
+    .await;
+
+    let td = TempIpcDir::new("mic-401");
+    let mut cfg = CoreEngineConfig::new("0.1.0", None);
+    cfg.idle_exit_timeout = Some(Duration::from_secs(60));
+    cfg.default_models_dir = Some(models_dir);
+    cfg.credentials_override = Some(ResolvedCredentials {
+        asr_api_key: Some("bad-key".into()),
+        asr_base_url: mock_url.clone(),
+        correction_api_key: Some("test-key".into()),
+        correction_api_base: mock_url,
+        matched_file: None,
+    });
+    cfg.local_asr_config = Some(LocalAsrConfig::new(paraformer_dir));
+    let engine = CoreEngine::new(cfg).unwrap();
+    let bridge = RecordingBridge::new();
+    let paths = engine
+        .start_ipc(
+            IpcPaths::from_socket_dir(&td.0).unwrap(),
+            bridge.clone(),
+            Arc::new(AtomicBool::new(true)),
+        )
+        .unwrap();
+
+    let mut client = TestClient::connect(&paths.socket_path).await;
+    let _ = client.recv_event(Duration::from_secs(1)).await.unwrap();
+
+    client
+        .send(&ClientCommand::StartSession {
+            session_id: "m-401".into(),
+            mode: SessionMode::Mic,
+            asr: StartAsrConfig {
+                model: "qwen-audio-3.0-asr-flash".into(),
+            },
+            corrector: StartCorrectorConfig { model: None },
+            models_dir: None,
+            credentials_path: None,
+            initial_context: Vec::new(),
+            target_mode: TargetMode::GlobalExcludeSelf,
+            target_filter: TargetFilter::None,
+        })
+        .await;
+
+    let _ = client
+        .recv_until(Duration::from_secs(8), |e| {
+            matches!(
+                e,
+                ServerEvent::Status {
+                    state: SessionState::Recording,
+                    ..
+                }
+            )
+        })
+        .await;
+    tokio::time::sleep(Duration::from_millis(900)).await;
+
+    push_mic_speech(&engine).await;
+
+    let live_evs = wait_for_event(&mut client, Duration::from_secs(20), |e| {
+        matches!(
+            e,
+            ServerEvent::Error { code, .. } if code == error_code::ASR_PAUSED
+        )
+    })
+    .await;
+
+    client
+        .send(&ClientCommand::StopSession {
+            session_id: "m-401".into(),
+            drain_corrections: true,
+        })
+        .await;
+
+    let mut drain_evs = live_evs;
+    drain_evs.extend(
+        client
+            .recv_until(Duration::from_secs(15), |e| {
+                matches!(
+                    e,
+                    ServerEvent::Status {
+                        state: SessionState::Stopped,
+                        ..
+                    }
+                )
+            })
+            .await,
+    );
+
+    let paused: Vec<_> = drain_evs
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                ServerEvent::Error {
+                    code,
+                    fatal: false,
+                    ..
+                } if code == error_code::ASR_PAUSED
+            )
+        })
+        .collect();
+    assert!(
+        !paused.is_empty(),
+        "expected a non-fatal asr_paused diagnostic, got {drain_evs:?}"
+    );
+    assert!(
+        paused.iter().any(|e| matches!(
+            e,
+            ServerEvent::Error { message, .. }
+                if message.contains("云端 ASR 已暂停") && message.contains(error_code::ASR_AUTH_FAILED)
+        )),
+        "asr_paused message must carry the root cause code: {paused:?}"
+    );
+
+    mock_task.abort();
+    engine.shutdown();
+}
+
 fn generate_test_speech_16k() -> Vec<f32> {
+    // Synthesize once per test *process*: parallel tests must never race on the temp WAV name.
+    static SPEECH: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
+    SPEECH.get_or_init(generate_test_speech_16k_uncached).clone()
+}
+
+fn generate_test_speech_16k_uncached() -> Vec<f32> {
     // Use macOS `say` to produce real 16 kHz human speech so real Silero VAD always triggers!
-    let tmp = std::env::temp_dir().join(format!("st-test-speech-{}.wav", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!(
+        "st-test-speech-{}-{}.wav",
+        std::process::id(),
+        TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
     let ok = std::process::Command::new("/usr/bin/say")
         .args([
             "-o",

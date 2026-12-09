@@ -8,14 +8,17 @@
 #   real local model files / upstream releases.
 # - `silero_vad` is pinned to the immutable `assets-v1` release tag so Helper SemVer
 #   upgrades never break model downloads.
-# - `helper_release_v0.1.0` records the verified 64-hex SHA-256 digest from
-#   `dist.noindex/stenel-helper-v0.1.0-arm64-macos.tar.gz.sha256`.
+# - `helper_release_v0.2.0` records the verified 64-hex SHA-256 digest from
+#   `dist.noindex/stenel-helper-v0.2.0-arm64-macos.tar.gz.sha256`.
 
 # --- Shared Silero VAD 16 kHz ONNX (1,250,932 B) ---
 59892301a48e373121ff29ef512598b4e5ff7ebba1a461e05d490fb3c21b354b  silero_vad  silero_vad_16k.onnx  https://github.com/Dragonshock/stenel/releases/download/assets-v1/silero_vad_16k.onnx  -
 
 # --- Audio Tap (stenel-audio / stenel-app) GTCRN Speech Enhancement Sidechain ONNX (535,638 B) ---
 e77603ac0c23dac3227dd2d7135b3a585cbee2679048aecfa886657d3ae1b534  gtcrn  gtcrn_simple.onnx  https://github.com/k2-fsa/sherpa-onnx/releases/download/speech-enhancement-models/gtcrn_simple.onnx  -
+
+# --- Mic Smart Turn v3.2 Semantic Turn-Taking ONNX (8,679,182 B) ---
+2bb026316b14a660486a75b1733cd3fbab8c2fd0314dc9af7be49f8cca967e4f  smart_turn  smart-turn-v3.2-cpu.onnx  https://huggingface.co/pipecat-ai/smart-turn-v3/resolve/main/smart-turn-v3.2-cpu.onnx  -
 
 # --- Shared Streaming Paraformer Trilingual INT8 (zh / yue / en, ~227.5 MiB) ---
 6047a644b41b236d9d8e89e3b94ef39d1b7037daab028131b722ca52e10b0357  paraformer_encoder  sherpa-onnx-streaming-paraformer-trilingual-zh-cantonese-en/encoder.int8.onnx  https://huggingface.co/csukuangfj/sherpa-onnx-streaming-paraformer-trilingual-zh-cantonese-en/resolve/main/encoder.int8.onnx  https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-paraformer-trilingual-zh-cantonese-en.tar.bz2
@@ -26,5 +29,5 @@ e77603ac0c23dac3227dd2d7135b3a585cbee2679048aecfa886657d3ae1b534  gtcrn  gtcrn_s
 02d0059b66a8fcd20d711962943b37b59b499536077e6c3a42bb64c3d750455f  sherpa_archive  vendor/sherpa-onnx/sherpa-onnx-v2.0.3-osx-arm64-static-no-tts-lib.tar.bz2  https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.3/sherpa-onnx-v2.0.3-osx-arm64-static-no-tts-lib.tar.bz2  -
 1f738de63a206328253ff471edda96b011fa1bd6f2a028f82967a7761abc2edd  sherpa_header  vendor/sherpa-onnx/include/sherpa-onnx/c-api/c-api.h  https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/v2.0.3/sherpa-onnx/c-api/c-api.h  -
 
-# --- GitHub Release Prebuilt Helper Archive (v0.1.0 arm64 macOS) ---
-e75a18b6996dd0a2ef94747f9dc58cc6a926ab647a4ee56bd2244d8095bdeadc  helper_release_v0.1.0  stenel-helper-v0.1.0-arm64-macos.tar.gz  https://github.com/Dragonshock/stenel/releases/download/v0.1.0/stenel-helper-v0.1.0-arm64-macos.tar.gz  -
+# --- GitHub Release Prebuilt Helper Archive (v0.2.0 arm64 macOS) ---
+e06e9d66c86145a95cf591f6a4d03f0b5a588f06b7da987c3d01763e19e8d95d  helper_release_v0.2.0  stenel-helper-v0.2.0-arm64-macos.tar.gz  https://github.com/Dragonshock/stenel/releases/download/v0.2.0/stenel-helper-v0.2.0-arm64-macos.tar.gz  -

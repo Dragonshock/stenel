@@ -1,8 +1,10 @@
-//! Mic mode (`v1` zero-regression pipeline):
-//! `audio` (48 kHz WebRTC AEC3 + dual SPSC + 2-stage PLL + 3:1 Kaiser FIR)
-//! -> `vad` (shared Silero VAD + residual echo gate + 20 s valley split)
-//! -> `local_asr` (shared Paraformer INT8 with 2,048-sample lag) + `asr` (Branch A/B cloud refine)
-//! -> `corrector` (mic-domain single-utterance LLM corrector + Cantonese guardrails).
+//! Mic mode pipeline:
+//! - `audio` (48 kHz WebRTC AEC3 + sonora NS/AGC2 + 2-stage PLL + 3:1 Kaiser FIR)
+//! - `vad` (Silero VAD + GTCRN sidechain + adaptive `p_floor` + Smart Turn v3.2 + 8 s/12 s split)
+//! - `local_asr` (shared Paraformer INT8, 4,096-sample lag, `MaybeSilence` hold buffering)
+//! - `asr` (Branch A/B cloud refine, 0.5 s hard-cut overlap dedup, 1,500 ms anti-HOL cap)
+//! - `corrector` (mic-domain micro-batch LLM corrector + Cantonese guardrails) with progressive
+//!   two-step writeback (`rev=101` cloud ASR -> `rev=102` LLM refinement).
 
 pub mod asr;
 pub mod audio;
@@ -19,6 +21,7 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
+use crate::audio::{HardCutDedupResult, dedup_hard_cut_overlap};
 use crate::credentials::ResolvedCredentials;
 use crate::ipc::{
     ContextEntry, ContextOrigin, CorrectorState, ServerEvent, SessionState, TccMicState,
@@ -42,7 +45,8 @@ use self::corrector::{
     CorrectorContextOrigin, CorrectorEvent, CorrectorHandle, CorrectorHealth,
     build_source_fallback_correction,
 };
-use self::vad::{VadConfig, VadEvent, VadThreadHandle};
+use self::corrector::parse_segment_seq;
+use self::vad::{SpeechEndReason, VadConfig, VadEvent, VadThreadHandle, is_transient_noise_segment};
 
 /// Default Stage-1 graceful drain timeout for in-flight & tail ASR finals (15 s).
 pub const DEFAULT_STAGE1_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
@@ -64,6 +68,11 @@ const BG_CORRECTOR_REORDER_WINDOW: Duration = Duration::from_secs(3);
 
 /// Maximum concurrent Branch-B empty-local-draft cloud fallback tasks (16 utterances).
 const MAX_IN_FLIGHT_BRANCH_B_CLOUD: usize = 16;
+
+/// Anti-head-of-line-blocking wait cap for a Branch-B cloud fallback that holds the strictly
+/// ascending emit order (`1,500 ms`): once it elapses while a later segment is already queued, the
+/// emit cursor advances past the stalled segment (its task keeps running and may still emit late).
+pub const BRANCH_B_HOL_CAP: Duration = Duration::from_millis(1_500);
 
 /// Internal asynchronous notices emitted by Mic background tasks back to the orchestrator.
 #[derive(Debug, Clone)]
@@ -184,6 +193,132 @@ fn build_asr_context_update(entries: &[ContextEntry]) -> AsrContextUpdate {
 // Hybrid Dual-Layer Coordinator (v1 Branch A/B + Ordered Reorder Window)
 // ============================================================================
 
+/// Per-segment VAD metadata published by the `vad -> local_asr` bridge.
+#[derive(Debug, Clone)]
+struct SegmentVadMeta {
+    /// 0.5 s hard-cut leading overlap (only when the previous segment ended in `HardCapValley`).
+    leading_overlap_pcm: Vec<i16>,
+    peak_speech_prob: f32,
+    effective_speech_ms: u64,
+}
+
+impl Default for SegmentVadMeta {
+    /// Defaults to "high confidence" so synthetic unit tests that never run a real VAD keep
+    /// emitting their drafts (never silently filtered).
+    fn default() -> Self {
+        Self {
+            leading_overlap_pcm: Vec::new(),
+            peak_speech_prob: 1.0,
+            effective_speech_ms: 1_000,
+        }
+    }
+}
+
+/// Shared per-segment VAD metadata keyed by `seg_seq` (`vad bridge` writes, coordinator reads).
+type SharedVadMeta = Arc<Mutex<HashMap<u64, SegmentVadMeta>>>;
+
+/// Shared ascending-`seg_seq` map of the last committed text of each segment (hard-cut dedup).
+type SharedCommittedText = Arc<Mutex<BTreeMap<u64, String>>>;
+
+fn lookup_segment_meta(map: &SharedVadMeta, seg_seq: u64) -> SegmentVadMeta {
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard.remove(&seg_seq).unwrap_or_default()
+}
+
+fn record_committed_text(map: &SharedCommittedText, seg_seq: u64, text: &str) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard.insert(seg_seq, trimmed.to_owned());
+    let floor = seg_seq.saturating_sub(32);
+    while let Some((&oldest, _)) = guard.iter().next() {
+        if oldest < floor {
+            guard.remove(&oldest);
+        } else {
+            break;
+        }
+    }
+}
+
+fn lookup_preceding_committed_text(
+    map: &SharedCommittedText,
+    context_ring: &Arc<Mutex<ContextRingBuffer>>,
+    seg_seq: u64,
+    segment_id: &str,
+) -> Option<String> {
+    {
+        let guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev_seq) = seg_seq.checked_sub(1)
+            && let Some(prev) = guard.get(&prev_seq)
+        {
+            return Some(prev.clone());
+        }
+        if let Some((_, text)) = guard.range(..seg_seq).next_back() {
+            return Some(text.clone());
+        }
+    }
+    let ring = context_ring.lock().unwrap_or_else(|e| e.into_inner());
+    ring.select_strictly_preceding_high_precision(segment_id)
+        .into_iter()
+        .last()
+        .map(|e| e.text)
+}
+
+fn concat_overlap_pcm(overlap: &[i16], clean_pcm: &[i16]) -> Vec<i16> {
+    if overlap.is_empty() {
+        return clean_pcm.to_vec();
+    }
+    let mut combined = Vec::with_capacity(overlap.len() + clean_pcm.len());
+    combined.extend_from_slice(overlap);
+    combined.extend_from_slice(clean_pcm);
+    combined
+}
+
+/// Detect a low-SNR isolated short English hallucination produced by the INT8 local Paraformer
+/// (e.g. `"and"`, `"but you a"`, `"the"`, `"okay."`, `"you know"`) in an otherwise Chinese /
+/// Cantonese session.
+///
+/// Triggers only when `peak_speech_prob < 0.75 || effective_speech_ms < 600`; never drops text
+/// containing any CJK / non-ASCII alphabetic character, and never drops 4+ word English or
+/// high-confidence longer utterances.
+pub fn is_low_snr_short_english_hallucination(
+    text: &str,
+    peak_speech_prob: f32,
+    effective_speech_ms: u64,
+) -> bool {
+    if !(peak_speech_prob < 0.75 || effective_speech_ms < 600) {
+        return false;
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_alphabetic() && !c.is_ascii())
+    {
+        return false;
+    }
+
+    let mut word_count = 0usize;
+    let mut has_ascii_letter = false;
+    for token in trimmed.split(|c: char| c.is_whitespace()) {
+        let word: String = token
+            .trim_matches(|c: char| !c.is_ascii_alphanumeric())
+            .to_owned();
+        if word.is_empty() {
+            continue;
+        }
+        word_count += 1;
+        if word.chars().any(|c| c.is_ascii_alphabetic()) {
+            has_ascii_letter = true;
+        }
+    }
+    has_ascii_letter && (1..=3).contains(&word_count)
+}
+
 enum FinalEmitSlot {
     ReadyLocal {
         segment_id: String,
@@ -192,6 +327,7 @@ enum FinalEmitSlot {
         local_draft: String,
         clean_pcm: Vec<i16>,
         local_ms: u64,
+        meta: SegmentVadMeta,
     },
     ReadyCloudFallback {
         segment_id: String,
@@ -207,12 +343,21 @@ enum FinalEmitSlot {
     },
 }
 
+/// In-flight Branch-B cloud fallback bookkeeping (anti-head-of-line-blocking cap).
+struct BranchBInFlight {
+    segment_id: String,
+    had_non_empty_interim: bool,
+    started_at: Instant,
+}
+
 struct BgCloudJob {
     seg_seq: u64,
     segment_id: String,
     local_draft: String,
     clean_pcm: Vec<i16>,
+    hard_cut_overlap_pcm: Vec<i16>,
     local_ms: u64,
+    meta: SegmentVadMeta,
 }
 
 struct PendingCorrectorDispatch {
@@ -234,6 +379,8 @@ enum CloudTaskResult {
         had_non_empty_interim: bool,
         local_ms: u64,
         cloud_ms: u64,
+        had_hard_cut_overlap: bool,
+        meta: SegmentVadMeta,
         outcome: CloudRefineResult,
     },
     BranchARefine {
@@ -242,6 +389,8 @@ enum CloudTaskResult {
         local_draft: String,
         local_ms: u64,
         cloud_ms: u64,
+        had_hard_cut_overlap: bool,
+        meta: SegmentVadMeta,
         outcome: CloudRefineResult,
     },
 }
@@ -265,9 +414,11 @@ struct HybridCoordinator {
     suppressed_active_interim: Option<(u64, String, String)>,
     branch_b_tasks: JoinSet<CloudTaskResult>,
     in_flight_bg_cloud: usize,
-    in_flight_branch_b_meta: BTreeMap<u64, (String, bool)>,
+    in_flight_branch_b_meta: BTreeMap<u64, BranchBInFlight>,
     in_flight_refine_meta: BTreeMap<u64, (String, String, u64)>,
     ready_for_corrector: BTreeMap<u64, PendingCorrectorDispatch>,
+    vad_meta: SharedVadMeta,
+    last_committed_text_by_seq: SharedCommittedText,
     stage1_timed_out: bool,
     stage1_cancel: CancellationToken,
     session_cancel: CancellationToken,
@@ -285,6 +436,8 @@ impl HybridCoordinator {
         context_ring: Arc<Mutex<ContextRingBuffer>>,
         perf_tracker: Arc<Mutex<SegmentPerfTracker>>,
         local_event_rx: mpsc::Receiver<LocalAsrEvent>,
+        vad_meta: SharedVadMeta,
+        last_committed_text_by_seq: SharedCommittedText,
         stage1_cancel: CancellationToken,
         session_cancel: CancellationToken,
     ) -> Self {
@@ -313,6 +466,8 @@ impl HybridCoordinator {
             in_flight_branch_b_meta: BTreeMap::new(),
             in_flight_refine_meta: BTreeMap::new(),
             ready_for_corrector: BTreeMap::new(),
+            vad_meta,
+            last_committed_text_by_seq,
             stage1_timed_out: false,
             stage1_cancel,
             session_cancel,
@@ -324,6 +479,30 @@ impl HybridCoordinator {
             .values()
             .map(|item| item.ready_at + BG_CORRECTOR_REORDER_WINDOW)
             .min()
+    }
+
+    /// Anti-head-of-line-blocking deadline: only armed when the Branch-B fallback occupying
+    /// `next_emit_seq` is still in flight AND a later segment is already queued behind it.
+    fn next_branch_b_hol_deadline(&self) -> Option<Instant> {
+        let in_flight = self.in_flight_branch_b_meta.get(&self.next_emit_seq)?;
+        let later_waiting = self
+            .emit_queue
+            .keys()
+            .any(|&seq| seq > self.next_emit_seq);
+        later_waiting.then(|| in_flight.started_at + BRANCH_B_HOL_CAP)
+    }
+
+    /// Advance the emit cursor past a stalled Branch-B fallback. The cloud task keeps running and
+    /// may still emit out-of-band when it completes with non-empty text.
+    fn unblock_stalled_branch_b(&mut self) {
+        if !self.in_flight_branch_b_meta.contains_key(&self.next_emit_seq) {
+            return;
+        }
+        eprintln!(
+            "stenel-mic: branch-B cloud fallback for seg-{:06} exceeded {} ms anti-HOL cap; advancing emit cursor",
+            self.next_emit_seq, BRANCH_B_HOL_CAP.as_millis()
+        );
+        self.next_emit_seq += 1;
     }
 
     async fn run(mut self) {
@@ -388,11 +567,19 @@ impl HybridCoordinator {
                                         let ctx = ctx_c.lock().unwrap_or_else(|e| e.into_inner());
                                         ctx.format_high_precision_bias(&job.segment_id)
                                     };
+                                    // The 0.5 s hard-cut overlap is prepended for the CLOUD copy
+                                    // only (never for local Paraformer).
+                                    let had_hard_cut_overlap =
+                                        !job.hard_cut_overlap_pcm.is_empty();
+                                    let cloud_pcm = concat_overlap_pcm(
+                                        &job.hard_cut_overlap_pcm,
+                                        &job.clean_pcm,
+                                    );
                                     let started = Instant::now();
                                     let outcome = refiner_c
                                         .refine_pcm_for_segment(
                                             &job.segment_id,
-                                            &job.clean_pcm,
+                                            &cloud_pcm,
                                             &context_bias,
                                             &cancel_c,
                                         )
@@ -404,6 +591,8 @@ impl HybridCoordinator {
                                         local_draft: job.local_draft,
                                         local_ms: job.local_ms,
                                         cloud_ms,
+                                        had_hard_cut_overlap,
+                                        meta: job.meta,
                                         outcome,
                                     });
                                 });
@@ -459,6 +648,7 @@ impl HybridCoordinator {
             }
 
             let next_reorder_deadline = self.next_reorder_deadline();
+            let branch_b_hol_deadline = self.next_branch_b_hol_deadline();
 
             tokio::select! {
                 biased;
@@ -497,12 +687,12 @@ impl HybridCoordinator {
                     self.stage1_timed_out = true;
 
                     let blocked_branch_b = std::mem::take(&mut self.in_flight_branch_b_meta);
-                    for (seq, (segment_id, had_non_empty_interim)) in blocked_branch_b {
+                    for (seq, inflight) in blocked_branch_b {
                         self.emit_queue.insert(
                             seq,
                             FinalEmitSlot::Skipped {
-                                segment_id,
-                                had_non_empty_interim,
+                                segment_id: inflight.segment_id,
+                                had_non_empty_interim: inflight.had_non_empty_interim,
                             },
                         );
                     }
@@ -553,6 +743,15 @@ impl HybridCoordinator {
                 }
 
                 _ = async {
+                    if let Some(deadline) = branch_b_hol_deadline {
+                        tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                    }
+                }, if branch_b_hol_deadline.is_some() => {
+                    self.unblock_stalled_branch_b();
+                    self.drain_ready_emit_queue().await;
+                }
+
+                _ = async {
                     if let Some(deadline) = next_reorder_deadline {
                         tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
                     }
@@ -578,6 +777,17 @@ impl HybridCoordinator {
                 message,
             })
             .await;
+    }
+
+    /// Report a GLOBAL cloud-ASR circuit-breaker trip (`asr_paused`) so Emacs can render
+    /// `[MIC·ASR-OFF]` instead of silently black-holing every subsequent utterance.
+    async fn emit_asr_paused(&self, code: &str, message: String) {
+        eprintln!("stenel-mic: cloud ASR paused globally ({code}): {message}");
+        self.emit_nonfatal_error(
+            error_code::ASR_PAUSED,
+            format!("云端 ASR 已暂停（{code}）: {message}"),
+        )
+        .await;
     }
 
     async fn handle_local_event(&mut self, ev: LocalAsrEvent) {
@@ -629,7 +839,40 @@ impl HybridCoordinator {
                     self.suppressed_active_interim = None;
                 }
 
-                let local_draft = local_text.trim().to_owned();
+                let mut local_draft = local_text.trim().to_owned();
+                let meta = lookup_segment_meta(&self.vad_meta, seg_seq);
+
+                // Transient noise (< 256 ms AND peak prob < 0.72) never reaches Emacs / cloud / D4.
+                if is_transient_noise_segment(meta.effective_speech_ms, meta.peak_speech_prob) {
+                    eprintln!(
+                        "stenel-mic: filtered transient noise segment {segment_id}: peak_prob={:.2}, eff_ms={}",
+                        meta.peak_speech_prob, meta.effective_speech_ms
+                    );
+                    self.emit_queue.insert(
+                        seg_seq,
+                        FinalEmitSlot::Skipped {
+                            segment_id,
+                            had_non_empty_interim,
+                        },
+                    );
+                    self.drain_ready_emit_queue().await;
+                    return;
+                }
+
+                // Low-SNR isolated short English hallucination post-filter.
+                if !local_draft.is_empty()
+                    && is_low_snr_short_english_hallucination(
+                        &local_draft,
+                        meta.peak_speech_prob,
+                        meta.effective_speech_ms,
+                    )
+                {
+                    eprintln!(
+                        "stenel-mic: dropped low-SNR short English local draft for {segment_id}: {:?} (peak_prob={:.2}, eff_ms={})",
+                        local_draft, meta.peak_speech_prob, meta.effective_speech_ms
+                    );
+                    local_draft.clear();
+                }
 
                 if !local_draft.is_empty() {
                     {
@@ -645,6 +888,7 @@ impl HybridCoordinator {
                             local_draft,
                             clean_pcm: trimmed_pcm,
                             local_ms,
+                            meta,
                         },
                     );
                     self.drain_ready_emit_queue().await;
@@ -660,16 +904,30 @@ impl HybridCoordinator {
                             let ctx = self.context_ring.lock().unwrap_or_else(|e| e.into_inner());
                             ctx.format_high_precision_bias(&segment_id)
                         };
-                        self.in_flight_branch_b_meta
-                            .insert(seg_seq, (segment_id.clone(), had_non_empty_interim));
+                        self.in_flight_branch_b_meta.insert(
+                            seg_seq,
+                            BranchBInFlight {
+                                segment_id: segment_id.clone(),
+                                had_non_empty_interim,
+                                started_at: Instant::now(),
+                            },
+                        );
                         let refiner = self.fg_cloud_refiner.clone().unwrap();
                         let cancel = self.stage1_cancel.child_token();
+                        // The 0.5 s hard-cut overlap is prepended for the CLOUD copy only.
+                        let had_hard_cut_overlap = !meta.leading_overlap_pcm.is_empty();
+                        let cloud_pcm = concat_overlap_pcm(&meta.leading_overlap_pcm, &trimmed_pcm);
+                        let meta_for_task = SegmentVadMeta {
+                            leading_overlap_pcm: Vec::new(),
+                            peak_speech_prob: meta.peak_speech_prob,
+                            effective_speech_ms: meta.effective_speech_ms,
+                        };
                         self.branch_b_tasks.spawn(async move {
                             let started = Instant::now();
                             let outcome = refiner
                                 .refine_pcm_for_segment(
                                     &segment_id,
-                                    &trimmed_pcm,
+                                    &cloud_pcm,
                                     &context_bias,
                                     &cancel,
                                 )
@@ -683,6 +941,8 @@ impl HybridCoordinator {
                                 had_non_empty_interim,
                                 local_ms,
                                 cloud_ms,
+                                had_hard_cut_overlap,
+                                meta: meta_for_task,
                                 outcome,
                             }
                         });
@@ -720,9 +980,13 @@ impl HybridCoordinator {
                 had_non_empty_interim,
                 local_ms,
                 cloud_ms,
+                had_hard_cut_overlap,
+                meta,
                 outcome,
             } => {
                 self.in_flight_branch_b_meta.remove(&seg_seq);
+                let mut final_slot: Option<FinalEmitSlot> = None;
+
                 match outcome {
                     CloudRefineResult::Ok {
                         text,
@@ -733,25 +997,77 @@ impl HybridCoordinator {
                             self.emit_nonfatal_error(ERR_ASR_PAYLOAD_TOO_LARGE, msg)
                                 .await;
                         }
-                        let cloud_text = text.trim().to_owned();
-                        if !cloud_text.is_empty() {
+                        let mut cloud_text = text.trim().to_owned();
+                        let mut discard = false;
+
+                        // 0.5 s hard-cut overlap suffix-prefix dedup against the previous segment.
+                        if had_hard_cut_overlap
+                            && !cloud_text.is_empty()
+                            && let Some(prev) = lookup_preceding_committed_text(
+                                &self.last_committed_text_by_seq,
+                                &self.context_ring,
+                                seg_seq,
+                                &segment_id,
+                            )
+                        {
+                            match dedup_hard_cut_overlap(
+                                &prev,
+                                &cloud_text,
+                                meta.effective_speech_ms,
+                            ) {
+                                HardCutDedupResult::DiscardPureOverlapTail => discard = true,
+                                HardCutDedupResult::Keep(deduped) => cloud_text = deduped,
+                            }
+                        }
+
+                        if discard {
+                            eprintln!(
+                                "stenel-mic: branch-B segment {segment_id} contained only the 0.5 s hard-cut overlap tail; dropped"
+                            );
+                        } else if !cloud_text.is_empty() {
                             {
                                 let mut ctx =
                                     self.context_ring.lock().unwrap_or_else(|e| e.into_inner());
                                 ctx.record_cloud_asr(&segment_id, &cloud_text);
                             }
-                            self.emit_queue.insert(
+                            record_committed_text(
+                                &self.last_committed_text_by_seq,
                                 seg_seq,
-                                FinalEmitSlot::ReadyCloudFallback {
-                                    segment_id,
-                                    start_ms,
-                                    end_ms,
-                                    cloud_text,
-                                    local_ms,
-                                    cloud_ms,
-                                },
+                                &cloud_text,
                             );
+                            final_slot = Some(FinalEmitSlot::ReadyCloudFallback {
+                                segment_id: segment_id.clone(),
+                                start_ms,
+                                end_ms,
+                                cloud_text,
+                                local_ms,
+                                cloud_ms,
+                            });
+                        }
+                    }
+                    CloudRefineResult::FatalConfig { code, message } => {
+                        self.emit_asr_paused(code, message).await;
+                    }
+                    CloudRefineResult::Fallback { reason } => {
+                        eprintln!(
+                            "stenel-mic: branch-B cloud fallback failed for {segment_id}: {reason}"
+                        );
+                    }
+                    CloudRefineResult::Cancelled => {}
+                }
+
+                match final_slot {
+                    Some(slot) => {
+                        if seg_seq < self.next_emit_seq {
+                            // Late Branch-B completion after the 1,500 ms anti-HOL unblock:
+                            // emit immediately out-of-band.
+                            self.emit_late_branch_b_slot(slot).await;
                         } else {
+                            self.emit_queue.insert(seg_seq, slot);
+                        }
+                    }
+                    None => {
+                        if seg_seq >= self.next_emit_seq {
                             self.emit_queue.insert(
                                 seg_seq,
                                 FinalEmitSlot::Skipped {
@@ -760,37 +1076,6 @@ impl HybridCoordinator {
                                 },
                             );
                         }
-                    }
-                    CloudRefineResult::FatalConfig { code, message } => {
-                        self.emit_nonfatal_error(code, message).await;
-                        self.emit_queue.insert(
-                            seg_seq,
-                            FinalEmitSlot::Skipped {
-                                segment_id,
-                                had_non_empty_interim,
-                            },
-                        );
-                    }
-                    CloudRefineResult::Fallback { reason } => {
-                        eprintln!(
-                            "stenel-mic: branch-B cloud fallback failed for {segment_id}: {reason}"
-                        );
-                        self.emit_queue.insert(
-                            seg_seq,
-                            FinalEmitSlot::Skipped {
-                                segment_id,
-                                had_non_empty_interim,
-                            },
-                        );
-                    }
-                    CloudRefineResult::Cancelled => {
-                        self.emit_queue.insert(
-                            seg_seq,
-                            FinalEmitSlot::Skipped {
-                                segment_id,
-                                had_non_empty_interim,
-                            },
-                        );
                     }
                 }
                 self.drain_ready_emit_queue().await;
@@ -801,12 +1086,14 @@ impl HybridCoordinator {
                 local_draft,
                 local_ms,
                 cloud_ms,
+                had_hard_cut_overlap,
+                meta,
                 outcome,
             } => {
                 self.in_flight_bg_cloud = self.in_flight_bg_cloud.saturating_sub(1);
                 self.in_flight_refine_meta.remove(&seg_seq);
 
-                let (source_text, has_cloud_refinement) = match outcome {
+                let mut cloud_text: Option<String> = match outcome {
                     CloudRefineResult::Ok {
                         text,
                         payload_too_large_msg,
@@ -817,44 +1104,160 @@ impl HybridCoordinator {
                                 .await;
                         }
                         let trimmed = text.trim().to_owned();
-                        if !trimmed.is_empty() {
-                            {
-                                let mut ctx =
-                                    self.context_ring.lock().unwrap_or_else(|e| e.into_inner());
-                                ctx.record_cloud_asr(&segment_id, &trimmed);
-                            }
-                            (trimmed, true)
-                        } else {
-                            (local_draft.clone(), false)
-                        }
+                        (!trimmed.is_empty()).then_some(trimmed)
                     }
                     CloudRefineResult::FatalConfig { code, message } => {
-                        self.emit_nonfatal_error(code, message).await;
-                        (local_draft.clone(), false)
+                        self.emit_asr_paused(code, message).await;
+                        None
                     }
                     CloudRefineResult::Fallback { reason } => {
                         eprintln!(
                             "stenel-mic: background cloud refinement fallback for {segment_id}: {reason}"
                         );
-                        (local_draft.clone(), false)
+                        None
                     }
-                    CloudRefineResult::Cancelled => (local_draft.clone(), false),
+                    CloudRefineResult::Cancelled => None,
                 };
 
-                self.ready_for_corrector.insert(
-                    seg_seq,
-                    PendingCorrectorDispatch {
-                        segment_id,
+                // 0.5 s hard-cut overlap suffix-prefix dedup (cloud copy only).
+                if had_hard_cut_overlap
+                    && let Some(ref ct) = cloud_text
+                    && let Some(prev) = lookup_preceding_committed_text(
+                        &self.last_committed_text_by_seq,
+                        &self.context_ring,
+                        seg_seq,
+                        &segment_id,
+                    )
+                {
+                    match dedup_hard_cut_overlap(&prev, ct, meta.effective_speech_ms) {
+                        HardCutDedupResult::DiscardPureOverlapTail => {
+                            eprintln!(
+                                "stenel-mic: segment {segment_id} cloud ASR returned only the 0.5 s hard-cut overlap tail; dropping the line"
+                            );
+                            let _ = self
+                                .outbound_tx
+                                .send(ServerEvent::Correction {
+                                    session_id: self.session_id.clone(),
+                                    segment_id: segment_id.clone(),
+                                    revision: 101,
+                                    base_text: local_draft,
+                                    corrected_text: String::new(),
+                                    changed: true,
+                                    drop: true,
+                                })
+                                .await;
+                            log_segment_perf(
+                                &self.session_id,
+                                &segment_id,
+                                local_ms,
+                                cloud_ms,
+                                0,
+                                true,
+                            );
+                            return;
+                        }
+                        HardCutDedupResult::Keep(deduped) => cloud_text = Some(deduped),
+                    }
+                }
+
+                let has_cloud_refinement = cloud_text.is_some();
+                if let Some(ref ct) = cloud_text {
+                    {
+                        let mut ctx =
+                            self.context_ring.lock().unwrap_or_else(|e| e.into_inner());
+                        ctx.record_cloud_asr(&segment_id, ct);
+                    }
+                    record_committed_text(&self.last_committed_text_by_seq, seg_seq, ct);
+                }
+
+                // ---- Stage 1: cloud ASR result -> rev=101 (immediate Emacs writeback) ----
+                let stage1_text = cloud_text.unwrap_or_else(|| local_draft.clone());
+                let stage1_changed = stage1_text.trim() != local_draft.trim();
+                let _ = self
+                    .outbound_tx
+                    .send(ServerEvent::Correction {
+                        session_id: self.session_id.clone(),
+                        segment_id: segment_id.clone(),
+                        revision: 101,
                         base_text: local_draft,
-                        source_text,
-                        has_cloud_refinement,
+                        corrected_text: stage1_text.clone(),
+                        changed: stage1_changed,
+                        drop: false,
+                    })
+                    .await;
+
+                // ---- Stage 2: enqueue D4 micro-batch correction (rev=102) ----
+                if self.corrector_handle.is_some()
+                    && !self.corrector_paused.load(Ordering::Acquire)
+                {
+                    self.ready_for_corrector.insert(
+                        seg_seq,
+                        PendingCorrectorDispatch {
+                            segment_id,
+                            base_text: stage1_text.clone(),
+                            source_text: stage1_text,
+                            has_cloud_refinement,
+                            local_ms,
+                            cloud_ms,
+                            ready_at: Instant::now(),
+                        },
+                    );
+                    self.flush_ready_for_corrector(false).await;
+                } else {
+                    log_segment_perf(
+                        &self.session_id,
+                        &segment_id,
                         local_ms,
                         cloud_ms,
-                        ready_at: Instant::now(),
-                    },
-                );
-                self.flush_ready_for_corrector(false).await;
+                        0,
+                        stage1_changed,
+                    );
+                }
             }
+        }
+    }
+
+    /// Emit a late Branch-B slot (its segment dropped out of the ordered emit cursor after the
+    /// 1,500 ms anti-HOL unblock).
+    async fn emit_late_branch_b_slot(&mut self, slot: FinalEmitSlot) {
+        let FinalEmitSlot::ReadyCloudFallback {
+            segment_id,
+            start_ms,
+            end_ms,
+            cloud_text,
+            local_ms,
+            cloud_ms,
+            ..
+        } = slot
+        else {
+            return;
+        };
+        let will_correct = self.corrector_handle.is_some()
+            && !self.corrector_paused.load(Ordering::Acquire);
+        let _ = self
+            .outbound_tx
+            .send(ServerEvent::UtteranceFinal {
+                session_id: self.session_id.clone(),
+                segment_id: segment_id.clone(),
+                revision: 100,
+                text: cloud_text.clone(),
+                will_correct,
+                start_ms: Some(start_ms),
+                end_ms: Some(end_ms),
+            })
+            .await;
+        if will_correct {
+            self.dispatch_to_corrector_or_fallback(
+                segment_id,
+                cloud_text.clone(),
+                cloud_text,
+                true,
+                local_ms,
+                cloud_ms,
+            )
+            .await;
+        } else {
+            log_segment_perf(&self.session_id, &segment_id, local_ms, cloud_ms, 0, false);
         }
     }
 
@@ -906,6 +1309,7 @@ impl HybridCoordinator {
                     local_draft,
                     clean_pcm,
                     local_ms,
+                    meta,
                 } => {
                     let cloud_eligible = !self.stage1_timed_out
                         && !self.cloud_asr_paused.load(Ordering::Acquire)
@@ -948,12 +1352,23 @@ impl HybridCoordinator {
                             seg_seq,
                             (segment_id.clone(), local_draft.clone(), local_ms),
                         );
+                        let SegmentVadMeta {
+                            leading_overlap_pcm,
+                            peak_speech_prob,
+                            effective_speech_ms,
+                        } = meta;
                         permit.send(BgCloudJob {
                             seg_seq,
                             segment_id,
                             local_draft,
                             clean_pcm,
+                            hard_cut_overlap_pcm: leading_overlap_pcm,
                             local_ms,
+                            meta: SegmentVadMeta {
+                                leading_overlap_pcm: Vec::new(),
+                                peak_speech_prob,
+                                effective_speech_ms,
+                            },
                         });
                     } else if will_correct {
                         self.ready_for_corrector.insert(
@@ -980,6 +1395,7 @@ impl HybridCoordinator {
                     cloud_text,
                     local_ms,
                     cloud_ms,
+                    ..
                 } => {
                     let will_correct = self.corrector_handle.is_some()
                         && !self.corrector_paused.load(Ordering::Acquire);
@@ -1091,6 +1507,7 @@ impl HybridCoordinator {
                 base_text,
                 corrected_text,
                 changed,
+                drop: _,
             } = build_source_fallback_correction(
                 segment_id,
                 base_text,
@@ -1111,7 +1528,7 @@ impl HybridCoordinator {
                 .send(ServerEvent::Correction {
                     session_id: self.session_id.clone(),
                     segment_id,
-                    revision,
+                    revision: revision.max(102),
                     base_text,
                     corrected_text,
                     changed,
@@ -1148,6 +1565,10 @@ pub struct MicStartParams {
     pub credentials: ResolvedCredentials,
     pub vad_model_path: PathBuf,
     pub silero_model: CompiledSileroModel,
+    /// Optional `gtcrn_simple.onnx` sidechain path (Silero-only role; ASR still gets sonora audio).
+    pub gtcrn_model_path: Option<PathBuf>,
+    /// Optional `smart-turn-v3.2-cpu.onnx` semantic end-of-turn model path.
+    pub smart_turn_model_path: Option<PathBuf>,
     pub paraformer_dir: Option<PathBuf>,
     pub local_asr: Option<Arc<LocalAsrManager>>,
     pub audio_config: AudioConfig,
@@ -1272,6 +1693,8 @@ pub async fn start_mic_session(
         credentials,
         vad_model_path,
         silero_model,
+        gtcrn_model_path,
+        smart_turn_model_path,
         paraformer_dir,
         local_asr,
         audio_config,
@@ -1413,6 +1836,9 @@ pub async fn start_mic_session(
         }
     }
 
+    let last_committed_text: SharedCommittedText = Arc::new(Mutex::new(BTreeMap::new()));
+    let vad_meta: SharedVadMeta = Arc::new(Mutex::new(HashMap::new()));
+
     let mut corrector_init_warn: Option<String> = None;
     let (corrector_state, corr_handle, corr_task, corr_forwarder_task) =
         if !offline_local_only
@@ -1437,6 +1863,7 @@ pub async fn start_mic_session(
                     let int_tx = internal_tx.clone();
                     let sid = session_id.clone();
                     let perf_c = Arc::clone(&perf_tracker);
+                    let committed_c = Arc::clone(&last_committed_text);
                     let fwd_task = tokio::spawn(async move {
                         while let Some(ev) = corr_event_rx.recv().await {
                             match ev {
@@ -1446,6 +1873,7 @@ pub async fn start_mic_session(
                                     base_text,
                                     corrected_text,
                                     changed,
+                                    drop,
                                 } => {
                                     let (local_ms, cloud_ms, corr_ms) = {
                                         let mut tracker =
@@ -1460,15 +1888,28 @@ pub async fn start_mic_session(
                                         corr_ms,
                                         changed,
                                     );
+                                    // Stage-2 writeback always lands at rev >= 102 so Emacs
+                                    // cleanly releases the `seg-ov` overlay opened by rev=101.
+                                    let out_revision = revision.max(102);
+                                    if !drop
+                                        && !corrected_text.trim().is_empty()
+                                        && let Some(seq) = parse_segment_seq(&segment_id)
+                                    {
+                                        record_committed_text(
+                                            &committed_c,
+                                            seq,
+                                            &corrected_text,
+                                        );
+                                    }
                                     let _ = out_tx
                                         .send(ServerEvent::Correction {
                                             session_id: sid.clone(),
                                             segment_id,
-                                            revision,
+                                            revision: out_revision,
                                             base_text,
                                             corrected_text,
                                             changed,
-                                            drop: false,
+                                            drop,
                                         })
                                         .await;
                                 }
@@ -1548,9 +1989,13 @@ pub async fn start_mic_session(
 
     let dsp_start_snap = dsp_handle.metrics_snapshot();
 
+    let mut vad_config = VadConfig::new(&vad_model_path);
+    vad_config.gtcrn_model_path = gtcrn_model_path;
+    vad_config.smart_turn_model_path = smart_turn_model_path;
+
     let vad_handle = match VadThreadHandle::spawn_with_model(
         silero_model,
-        VadConfig::new(&vad_model_path),
+        vad_config,
         clean_rx,
         vad_tx,
         Arc::clone(&max_utterance_ms),
@@ -1700,9 +2145,13 @@ pub async fn start_mic_session(
 
         let bridge_cancel = session_cancel.clone();
         let bridge_perf = Arc::clone(&perf_tracker);
+        let bridge_meta = Arc::clone(&vad_meta);
+        let bridge_out_tx = outbound_tx.clone();
+        let bridge_sid = session_id.clone();
         let vad_bridge_task = tokio::spawn(async move {
             let mut next_seg_seq: u64 = 1;
             let mut active_seg_seq: Option<u64> = None;
+            let mut next_leading_overlap: Vec<i16> = Vec::new();
             let mut local_tx = Some(local_input_tx);
             loop {
                 tokio::select! {
@@ -1716,6 +2165,21 @@ pub async fn start_mic_session(
                                 next_seg_seq += 1;
                                 active_seg_seq = Some(seg_seq);
                                 let segment_id = format!("seg-{seg_seq:06}");
+                                {
+                                    let mut guard = bridge_meta
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    guard.insert(
+                                        seg_seq,
+                                        SegmentVadMeta {
+                                            leading_overlap_pcm: std::mem::take(
+                                                &mut next_leading_overlap,
+                                            ),
+                                            peak_speech_prob: 0.0,
+                                            effective_speech_ms: 0,
+                                        },
+                                    );
+                                }
                                 LocalAsrInput::SpeechStart {
                                     seg_seq,
                                     segment_id,
@@ -1725,17 +2189,53 @@ pub async fn start_mic_session(
                             VadEvent::AudioChunk { pcm_s16le, .. } => {
                                 LocalAsrInput::AudioChunk { pcm_s16le }
                             }
+                            VadEvent::SilenceHold { active } => {
+                                LocalAsrInput::SetSilenceHold(active)
+                            }
+                            VadEvent::SilenceReset { .. } => {
+                                next_leading_overlap.clear();
+                                LocalAsrInput::SilenceMaintenance
+                            }
+                            VadEvent::Diagnostic { code, message } => {
+                                let _ = bridge_out_tx
+                                    .send(ServerEvent::Error {
+                                        session_id: Some(bridge_sid.clone()),
+                                        code,
+                                        fatal: false,
+                                        message,
+                                    })
+                                    .await;
+                                continue;
+                            }
                             VadEvent::SpeechEnd {
                                 end_ms,
-                                reason: _,
+                                reason,
                                 trim_tail_samples,
                                 split_tail_samples,
+                                peak_speech_prob,
+                                effective_speech_ms,
+                                hard_cut_overlap_pcm,
                             } => {
                                 if let Some(seq) = active_seg_seq.take() {
                                     let mut tracker = bridge_perf
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner());
                                     tracker.mark_speech_end(seq);
+                                    drop(tracker);
+                                    let mut guard = bridge_meta
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    let meta = guard.entry(seq).or_default();
+                                    meta.peak_speech_prob = peak_speech_prob;
+                                    meta.effective_speech_ms = effective_speech_ms;
+                                }
+                                if reason == SpeechEndReason::HardCapValley
+                                    && !hard_cut_overlap_pcm.is_empty()
+                                {
+                                    // Prepended to the immediately following segment's CLOUD copy.
+                                    next_leading_overlap = hard_cut_overlap_pcm;
+                                } else {
+                                    next_leading_overlap.clear();
                                 }
                                 LocalAsrInput::SpeechEnd {
                                     end_ms,
@@ -1764,6 +2264,8 @@ pub async fn start_mic_session(
             Arc::clone(&context_ring),
             Arc::clone(&perf_tracker),
             local_event_rx,
+            Arc::clone(&vad_meta),
+            Arc::clone(&last_committed_text),
             stage1_cancel.clone(),
             session_cancel.clone(),
         );
@@ -1789,6 +2291,8 @@ pub async fn start_mic_session(
         }
 
         let bridge_cancel = session_cancel.clone();
+        let bridge_out_tx = outbound_tx.clone();
+        let bridge_sid = session_id.clone();
         let vad_bridge_task = tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -1801,11 +2305,28 @@ pub async fn start_mic_session(
                             VadEvent::AudioChunk { pcm_s16le, ts_ms } => {
                                 AsrInput::AudioChunk { pcm_s16le, ts_ms }
                             }
+                            // Cloud-only mode has no streaming local recognizer: the silence hold
+                            // and silence-reset maintenance hooks are pure no-ops here.
+                            VadEvent::SilenceHold { .. } | VadEvent::SilenceReset { .. } => {
+                                continue;
+                            }
+                            VadEvent::Diagnostic { code, message } => {
+                                let _ = bridge_out_tx
+                                    .send(ServerEvent::Error {
+                                        session_id: Some(bridge_sid.clone()),
+                                        code,
+                                        fatal: false,
+                                        message,
+                                    })
+                                    .await;
+                                continue;
+                            }
                             VadEvent::SpeechEnd {
                                 end_ms,
                                 reason: _,
                                 trim_tail_samples,
                                 split_tail_samples,
+                                ..
                             } => AsrInput::SpeechEnd {
                                 end_ms,
                                 trim_tail_samples,
@@ -2274,5 +2795,440 @@ async fn run_graceful_drain(
     MicDrainOutcome {
         consumers,
         session_id,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_coordinator() -> (HybridCoordinator, mpsc::Receiver<ServerEvent>) {
+        let (out_tx, out_rx) = mpsc::channel(128);
+        let (_local_tx, local_rx) = mpsc::channel(64);
+        let coord = HybridCoordinator::with_perf_tracker(
+            "s-test".to_owned(),
+            out_tx,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            None,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(ContextRingBuffer::new(Vec::new()))),
+            Arc::new(Mutex::new(SegmentPerfTracker::default())),
+            local_rx,
+            Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(Mutex::new(BTreeMap::new())),
+            CancellationToken::new(),
+            CancellationToken::new(),
+        );
+        (coord, out_rx)
+    }
+
+    fn branch_a(
+        seg_seq: u64,
+        local_draft: &str,
+        cloud_text: &str,
+        had_hard_cut_overlap: bool,
+        meta: SegmentVadMeta,
+    ) -> CloudTaskResult {
+        CloudTaskResult::BranchARefine {
+            seg_seq,
+            segment_id: format!("seg-{seg_seq:06}"),
+            local_draft: local_draft.to_owned(),
+            local_ms: 10,
+            cloud_ms: 20,
+            had_hard_cut_overlap,
+            meta,
+            outcome: CloudRefineResult::Ok {
+                text: cloud_text.to_owned(),
+                payload_too_large_msg: None,
+                new_hard_cap_ms: None,
+            },
+        }
+    }
+
+    fn drain_events(rx: &mut mpsc::Receiver<ServerEvent>) -> Vec<ServerEvent> {
+        let mut out = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            out.push(ev);
+        }
+        out
+    }
+
+    #[test]
+    fn low_snr_short_english_hallucination_matrix() {
+        // Filtered: isolated short ASCII words at low SNR / short duration.
+        for text in ["and", "but you a", "the", "okay.", "you know", "  And  "] {
+            assert!(
+                is_low_snr_short_english_hallucination(text, 0.55, 900),
+                "{text:?} must be filtered at peak 0.55"
+            );
+            assert!(
+                is_low_snr_short_english_hallucination(text, 0.95, 400),
+                "{text:?} must be filtered at 400 ms"
+            );
+        }
+
+        // Preserved: normal Chinese / Cantonese, 4+ word English, high-confidence longer English.
+        assert!(!is_low_snr_short_english_hallucination("今天开会", 0.40, 400));
+        assert!(!is_low_snr_short_english_hallucination("我哋而家開始", 0.35, 300));
+        assert!(!is_low_snr_short_english_hallucination(
+            "we should ship this tomorrow",
+            0.40,
+            400
+        ));
+        assert!(!is_low_snr_short_english_hallucination("and", 0.95, 1_200));
+        assert!(!is_low_snr_short_english_hallucination("the", 0.75, 900));
+        assert!(!is_low_snr_short_english_hallucination("   ", 0.10, 100));
+        assert!(!is_low_snr_short_english_hallucination("中文 mixed 词", 0.10, 100));
+    }
+
+    #[tokio::test]
+    async fn progressive_two_step_writeback_emits_rev101_then_rev102() {
+        let (mut coord, mut out_rx) = test_coordinator();
+
+        coord
+            .handle_cloud_task_result(branch_a(
+                1,
+                "你好世界",
+                "你好，世界。",
+                false,
+                SegmentVadMeta::default(),
+            ))
+            .await;
+
+        let events = drain_events(&mut out_rx);
+        assert_eq!(events.len(), 1, "stage 1 must emit exactly one event: {events:?}");
+        match &events[0] {
+            ServerEvent::Correction {
+                revision,
+                base_text,
+                corrected_text,
+                changed,
+                drop,
+                ..
+            } => {
+                assert_eq!(*revision, 101, "cloud ASR must land at rev=101");
+                assert_eq!(base_text, "你好世界");
+                assert_eq!(corrected_text, "你好，世界。");
+                assert!(*changed);
+                assert!(!*drop);
+            }
+            other => panic!("expected rev=101 Correction, got {other:?}"),
+        }
+
+        // Stage 2 (corrector unavailable -> deterministic source fallback) must be rev >= 102 so
+        // Emacs cleanly releases the `seg-ov` overlay opened by rev=101.
+        coord
+            .dispatch_to_corrector_or_fallback(
+                "seg-000001".to_owned(),
+                "你好，世界。".to_owned(),
+                "你好，世界。".to_owned(),
+                true,
+                10,
+                20,
+            )
+            .await;
+        let events = drain_events(&mut out_rx);
+        assert_eq!(events.len(), 1, "stage 2 must emit exactly one event: {events:?}");
+        match &events[0] {
+            ServerEvent::Correction {
+                revision,
+                base_text,
+                corrected_text,
+                changed,
+                ..
+            } => {
+                assert_eq!(*revision, 102, "stage 2 must land at rev >= 102");
+                assert_eq!(base_text, "你好，世界。");
+                assert_eq!(corrected_text, "你好，世界。");
+                assert!(!*changed);
+            }
+            other => panic!("expected rev=102 Correction, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn hard_cut_overlap_pure_tail_drops_line_and_prefix_overlap_is_trimmed() {
+        let (mut coord, mut out_rx) = test_coordinator();
+
+        // Segment 1 establishes the committed preceding text.
+        coord
+            .handle_cloud_task_result(branch_a(
+                1,
+                "今天我们讨论架构设计方案",
+                "今天我们讨论架构设计方案",
+                false,
+                SegmentVadMeta::default(),
+            ))
+            .await;
+        let first = drain_events(&mut out_rx);
+        assert_eq!(first.len(), 1);
+
+        // Segment 2: cloud ASR returned ONLY the 0.5 s hard-cut overlap tail -> drop the line.
+        coord
+            .handle_cloud_task_result(branch_a(
+                2,
+                "架构设计方案",
+                "架构设计方案",
+                true,
+                SegmentVadMeta {
+                    leading_overlap_pcm: vec![0i16; 8_000],
+                    peak_speech_prob: 0.9,
+                    effective_speech_ms: 400,
+                },
+            ))
+            .await;
+        let events = drain_events(&mut out_rx);
+        assert_eq!(events.len(), 1, "pure overlap tail must emit one drop: {events:?}");
+        match &events[0] {
+            ServerEvent::Correction {
+                revision,
+                base_text,
+                corrected_text,
+                changed,
+                drop,
+                ..
+            } => {
+                assert_eq!(*revision, 101);
+                assert_eq!(base_text, "架构设计方案");
+                assert_eq!(corrected_text, "");
+                assert!(*changed);
+                assert!(*drop, "a pure overlap tail must drop the line");
+            }
+            other => panic!("expected drop correction, got {other:?}"),
+        }
+
+        // Segment 3: partial overlap -> dedup trims the repeated prefix and keeps the new words.
+        coord
+            .handle_cloud_task_result(branch_a(
+                3,
+                "架构设计方案非常重要",
+                "架构设计方案非常重要",
+                true,
+                SegmentVadMeta {
+                    leading_overlap_pcm: vec![0i16; 8_000],
+                    peak_speech_prob: 0.9,
+                    effective_speech_ms: 2_000,
+                },
+            ))
+            .await;
+        let events = drain_events(&mut out_rx);
+        match &events[0] {
+            ServerEvent::Correction {
+                revision,
+                corrected_text,
+                changed,
+                ..
+            } => {
+                assert_eq!(*revision, 101);
+                assert_eq!(corrected_text, "非常重要", "suffix-prefix overlap must be trimmed");
+                assert!(*changed);
+            }
+            other => panic!("expected rev=101 Correction, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn transient_noise_and_low_snr_drafts_never_reach_emacs() {
+        let (mut coord, mut out_rx) = test_coordinator();
+        let vad_meta = Arc::clone(&coord.vad_meta);
+
+        // seg-000001: transient noise (96 ms, peak 0.20) -> Skipped, zero outbound events.
+        vad_meta.lock().unwrap().insert(
+            1,
+            SegmentVadMeta {
+                leading_overlap_pcm: Vec::new(),
+                peak_speech_prob: 0.20,
+                effective_speech_ms: 96,
+            },
+        );
+        coord
+            .handle_local_event(LocalAsrEvent::Final {
+                seg_seq: 1,
+                segment_id: "seg-000001".into(),
+                start_ms: 0,
+                end_ms: 96,
+                local_text: "and".into(),
+                trimmed_pcm: vec![0i16; MIN_FINAL_SAMPLES],
+            })
+            .await;
+        assert!(
+            drain_events(&mut out_rx).is_empty(),
+            "transient noise must never write to Emacs"
+        );
+
+        // seg-000002: low-SNR short English draft ("but you a") -> draft cleared -> Skipped.
+        vad_meta.lock().unwrap().insert(
+            2,
+            SegmentVadMeta {
+                leading_overlap_pcm: Vec::new(),
+                peak_speech_prob: 0.55,
+                effective_speech_ms: 900,
+            },
+        );
+        coord
+            .handle_local_event(LocalAsrEvent::Final {
+                seg_seq: 2,
+                segment_id: "seg-000002".into(),
+                start_ms: 200,
+                end_ms: 1_100,
+                local_text: "but you a".into(),
+                trimmed_pcm: vec![0i16; MIN_FINAL_SAMPLES],
+            })
+            .await;
+        assert!(
+            drain_events(&mut out_rx).is_empty(),
+            "low-SNR short English hallucination must never reach Emacs"
+        );
+
+        // seg-000003: high-confidence longer English draft ("and") -> kept as-is.
+        vad_meta.lock().unwrap().insert(
+            3,
+            SegmentVadMeta {
+                leading_overlap_pcm: Vec::new(),
+                peak_speech_prob: 0.95,
+                effective_speech_ms: 1_200,
+            },
+        );
+        coord
+            .handle_local_event(LocalAsrEvent::Final {
+                seg_seq: 3,
+                segment_id: "seg-000003".into(),
+                start_ms: 1_200,
+                end_ms: 2_400,
+                local_text: "and".into(),
+                trimmed_pcm: vec![0i16; MIN_FINAL_SAMPLES],
+            })
+            .await;
+        let events = drain_events(&mut out_rx);
+        assert_eq!(events.len(), 1, "high-confidence draft must be emitted: {events:?}");
+        match &events[0] {
+            ServerEvent::UtteranceFinal {
+                revision, text, ..
+            } => {
+                assert_eq!(*revision, 100);
+                assert_eq!(text, "and");
+            }
+            other => panic!("expected UtteranceFinal, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn global_fatal_config_emits_asr_paused_non_fatal() {
+        let (mut coord, mut out_rx) = test_coordinator();
+        coord
+            .handle_cloud_task_result(CloudTaskResult::BranchARefine {
+                seg_seq: 1,
+                segment_id: "seg-000001".into(),
+                local_draft: "本地草稿".into(),
+                local_ms: 5,
+                cloud_ms: 6,
+                had_hard_cut_overlap: false,
+                meta: SegmentVadMeta::default(),
+                outcome: CloudRefineResult::FatalConfig {
+                    code: error_code::ASR_AUTH_FAILED,
+                    message: "invalid api key".into(),
+                },
+            })
+            .await;
+
+        let events = drain_events(&mut out_rx);
+        match &events[0] {
+            ServerEvent::Error {
+                code,
+                fatal,
+                message,
+                session_id,
+            } => {
+                assert_eq!(code, error_code::ASR_PAUSED, "must surface asr_paused");
+                assert!(!*fatal, "asr_paused must stay non-fatal");
+                assert!(message.contains("云端 ASR 已暂停"), "message={message}");
+                assert!(message.contains(error_code::ASR_AUTH_FAILED));
+                assert_eq!(session_id.as_deref(), Some("s-test"));
+            }
+            other => panic!("expected asr_paused Error, got {other:?}"),
+        }
+        // The local draft still lands as rev=101 so Emacs is never left with an overlay.
+        assert!(events.iter().any(|e| matches!(
+            e,
+            ServerEvent::Correction {
+                revision: 101,
+                base_text,
+                corrected_text,
+                changed: false,
+                ..
+            } if base_text == "本地草稿" && corrected_text == "本地草稿"
+        )));
+    }
+
+    #[tokio::test]
+    async fn branch_b_1500ms_anti_hol_cap_unblocks_later_segments() {
+        let (mut coord, mut out_rx) = test_coordinator();
+        coord.next_emit_seq = 1;
+
+        // No later segment queued -> no deadline.
+        coord.in_flight_branch_b_meta.insert(
+            1,
+            BranchBInFlight {
+                segment_id: "seg-000001".into(),
+                had_non_empty_interim: false,
+                started_at: Instant::now(),
+            },
+        );
+        assert!(coord.next_branch_b_hol_deadline().is_none());
+
+        // A later segment queued behind the stalled Branch B -> the deadline arms at +1,500 ms.
+        coord.emit_queue.insert(
+            2,
+            FinalEmitSlot::Skipped {
+                segment_id: "seg-000002".into(),
+                had_non_empty_interim: false,
+            },
+        );
+        let deadline = coord
+            .next_branch_b_hol_deadline()
+            .expect("HOL deadline must arm");
+        assert!(
+            deadline.duration_since(Instant::now()) <= BRANCH_B_HOL_CAP,
+            "anti-HOL deadline must arm at started_at + 1,500 ms"
+        );
+        assert_eq!(BRANCH_B_HOL_CAP, Duration::from_millis(1_500));
+
+        coord.unblock_stalled_branch_b();
+        assert_eq!(coord.next_emit_seq, 2, "emit cursor must advance past the stall");
+        coord.drain_ready_emit_queue().await;
+
+        // The stalled Branch B finishing later with non-empty text still emits out-of-band.
+        coord
+            .handle_cloud_task_result(CloudTaskResult::BranchBFallback {
+                seg_seq: 1,
+                segment_id: "seg-000001".into(),
+                start_ms: 0,
+                end_ms: 1_000,
+                had_non_empty_interim: false,
+                local_ms: 10,
+                cloud_ms: 1_600,
+                had_hard_cut_overlap: false,
+                meta: SegmentVadMeta::default(),
+                outcome: CloudRefineResult::Ok {
+                    text: "迟到的云端结果".into(),
+                    payload_too_large_msg: None,
+                    new_hard_cap_ms: None,
+                },
+            })
+            .await;
+        let events = drain_events(&mut out_rx);
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                ServerEvent::UtteranceFinal {
+                    revision: 100,
+                    text,
+                    segment_id,
+                    ..
+                } if text == "迟到的云端结果" && segment_id == "seg-000001"
+            )),
+            "late Branch-B completion must still be emitted: {events:?}"
+        );
     }
 }

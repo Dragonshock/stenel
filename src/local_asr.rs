@@ -9,8 +9,13 @@
 //!   handle lives exclusively on `"st-local-asr"`.
 //! - **Strict LIFO destruction**: `OnlineResultGuard` -> `OnlineStreamGuard` -> `OnlineRecognizerGuard`.
 //! - **Parameterized stream lag (ADV-09)**:
-//!   - `mic` mode passes `MIC_LOCAL_ASR_STREAM_LAG_SAMPLES = 2_048` (128 ms, matching v1 VAD `HardCapValley` 4-frame lookback);
-//!   - `audio` mode passes `AUDIO_LOCAL_ASR_STREAM_LAG_SAMPLES = 4_096` (256 ms, matching v2 VAD `HardCapValley` 8-frame lookback).
+//!   - `mic` mode passes `MIC_LOCAL_ASR_STREAM_LAG_SAMPLES = 4_096` (256 ms = 8 x 32 ms VAD frames,
+//!     matching the mic VAD `HardCapValley` `MAX_VALLEY_LOOKBACK_FRAMES = 8` lookback);
+//!   - `audio` mode passes `AUDIO_LOCAL_ASR_STREAM_LAG_SAMPLES = 4_096` (256 ms, matching v2 VAD
+//!     `HardCapValley` 8-frame lookback).
+//! - **`MaybeSilence` hold buffering**: [`LocalAsrInput::SetSilenceHold`] pauses incremental feeding
+//!   into the streaming recognizer so 100% of the VAD-trimmed trailing noise can be withdrawn from
+//!   `pending_f32` on `SpeechEnd` before the 1,000 ms zero-padding flush.
 //! - **Canonical directory check before hot reuse (ADV-09)**: when `loaded_canonical_dir == resolved_canonical_dir`,
 //!   the loaded 227 MiB INT8 `OnlineRecognizer` is reused across `mic` <-> `audio` switches at 0 ms;
 //!   if `models_dir` changes, the old recognizer is dropped first before loading the new weights.
@@ -48,8 +53,9 @@ pub const LOCAL_ASR_FEATURE_DIM: i32 = 80;
 /// Streaming push chunk size in 16 kHz samples: 160 ms = 2,560 samples (5 x 32 ms VAD frames).
 pub const LOCAL_ASR_PUSH_CHUNK_SAMPLES: usize = 2_560;
 
-/// Mic-mode streaming lag buffer: 128 ms = 2,048 samples (4 x 32 ms VAD frames, v1 alignment).
-pub const MIC_LOCAL_ASR_STREAM_LAG_SAMPLES: usize = 2_048;
+/// Mic-mode streaming lag buffer: 256 ms = 4,096 samples (8 x 32 ms VAD frames, aligned with the
+/// mic VAD `HardCapValley` `MAX_VALLEY_LOOKBACK_FRAMES = 8` / `4,096`-sample valley window).
+pub const MIC_LOCAL_ASR_STREAM_LAG_SAMPLES: usize = 4_096;
 
 /// Audio-mode streaming lag buffer: 256 ms = 4,096 samples (8 x 32 ms VAD frames, v2 alignment).
 pub const AUDIO_LOCAL_ASR_STREAM_LAG_SAMPLES: usize = 4_096;
@@ -203,11 +209,11 @@ pub struct ValidatedModelFiles {
     pub tokens_path: PathBuf,
 }
 
-/// Per-session parameters allowing `mic` (2,048 lag) and `audio` (4,096 lag) to share one
+/// Per-session parameters allowing `mic` (4,096 lag) and `audio` (4,096 lag) to share one
 /// `LocalAsrManager` and verify `model_dir` consistency before hot reuse (ADV-09).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalAsrSessionParams {
-    /// Trailing 16 kHz samples retained unfed in `pending_f32` (`2_048` mic, `4_096` audio).
+    /// Trailing 16 kHz samples retained unfed in `pending_f32` (`4_096` for both mic and audio).
     pub stream_lag_samples: usize,
     /// Optional explicit Paraformer directory or unified models root for this session.
     pub model_dir: Option<PathBuf>,
@@ -376,6 +382,10 @@ pub enum LocalAsrInput {
     /// V2-ADV-18 maintenance hook sent on confirmed silence reset: inspects `phys_footprint`
     /// only when no `OnlineStream` is active and rebuilds `OnlineRecognizer` if > 650 MiB.
     SilenceMaintenance,
+    /// Pause (`true`) or resume (`false`) incremental feeding into the streaming recognizer during
+    /// VAD `MaybeSilence`, keeping all tentative trailing frames in `pending_f32` so `SpeechEnd`
+    /// can withdraw 100% of trimmed tail noise before finalizing with 1,000 ms zero-padding.
+    SetSilenceHold(bool),
 }
 
 /// Sequential output events emitted by a local ASR session.
@@ -899,6 +909,9 @@ struct ActiveUtterance<S> {
     pending_f32: Vec<f32>,
     fed_any_audio: bool,
     last_emitted_text: String,
+    /// `true` while VAD is in `MaybeSilence`: incremental feeding is paused so every trimmed tail
+    /// frame is still retractable from `pending_f32`.
+    silence_hold: bool,
     stream: Option<S>,
 }
 
@@ -1172,6 +1185,22 @@ fn run_active_session<B: LocalRecognizerBackend>(
                     }
                 }
             }
+            LocalAsrInput::SetSilenceHold(active) => {
+                if let Some(utter) = state.active_utterance.as_mut() {
+                    utter.silence_hold = active;
+                }
+                if !active
+                    && !maybe_decode_and_emit_interim(
+                        backend,
+                        state,
+                        push_chunk_samples,
+                        stream_lag_samples,
+                        event_tx,
+                    )
+                {
+                    break;
+                }
+            }
             LocalAsrInput::SpeechStart {
                 seg_seq,
                 segment_id,
@@ -1213,6 +1242,7 @@ fn run_active_session<B: LocalRecognizerBackend>(
                     pending_f32,
                     fed_any_audio: false,
                     last_emitted_text: String::new(),
+                    silence_hold: false,
                     stream,
                 });
 
@@ -1333,6 +1363,10 @@ fn maybe_decode_and_emit_interim<B: LocalRecognizerBackend>(
     let Some(active) = state.active_utterance.as_mut() else {
         return true;
     };
+    // `MaybeSilence` hold: keep every tentative trailing frame retractable in `pending_f32`.
+    if active.silence_hold {
+        return true;
+    }
     let feed_threshold = push_chunk_samples.saturating_add(stream_lag_samples);
     if active.pending_f32.len() < feed_threshold {
         return true;
@@ -1787,6 +1821,10 @@ mod tests {
         phys_bytes: Arc<AtomicU64>,
         created_dirs: Arc<Mutex<Vec<PathBuf>>>,
         stream_counter: Arc<AtomicUsize>,
+        /// Every accepted sample in order (used to prove zero tail noise is fed).
+        fed_all: Arc<Mutex<Vec<f32>>>,
+        /// Samples accepted strictly BEFORE `input_finished` (i.e. real speech, not zero padding).
+        fed_before_finish: Arc<Mutex<Vec<f32>>>,
     }
 
     impl MockBackend {
@@ -1796,6 +1834,8 @@ mod tests {
                 phys_bytes: Arc::new(AtomicU64::new(0)),
                 created_dirs: Arc::new(Mutex::new(Vec::new())),
                 stream_counter: Arc::new(AtomicUsize::new(0)),
+                fed_all: Arc::new(Mutex::new(Vec::new())),
+                fed_before_finish: Arc::new(Mutex::new(Vec::new())),
             }
         }
     }
@@ -1840,7 +1880,12 @@ mod tests {
             *n += samples.len();
             if !stream.finished.load(Ordering::Acquire) {
                 self.accepted_before_finish.lock().unwrap().push(samples.len());
+                self.fed_before_finish
+                    .lock()
+                    .unwrap()
+                    .extend_from_slice(samples);
             }
+            self.fed_all.lock().unwrap().extend_from_slice(samples);
         }
 
         fn is_ready(&self, _rec: &Self::Recognizer, _stream: &Self::Stream) -> bool {
@@ -1877,7 +1922,7 @@ mod tests {
         };
         let mgr = LocalAsrManager::with_backend(cfg, backend.clone()).unwrap();
 
-        // Session 1: mic (2048 lag) on dir_a -> cold load
+        // Session 1: mic (4,096 lag) on dir_a -> cold load
         let mut s1 = mgr
             .start_session_with_params(LocalAsrSessionParams::mic(Some(dir_a.0.clone())))
             .unwrap();
@@ -1888,16 +1933,16 @@ mod tests {
         })
         .await
         .unwrap();
-        // 2560 + 2048 = 4608 -> triggers 1 interim feed of 2560 samples (retaining 2048 lag)
+        // 2,560 + 4,096 = 6,656 -> triggers 1 interim feed of 2,560 samples (retaining 4,096 lag)
         s1.send(LocalAsrInput::AudioChunk {
-            pcm_s16le: vec![100; 4_608],
+            pcm_s16le: vec![100; 6_656],
         })
         .await
         .unwrap();
         s1.send(LocalAsrInput::SpeechEnd {
             end_ms: 300,
             trim_tail_samples: 0,
-            split_tail_samples: 2_048,
+            split_tail_samples: 4_096,
         })
         .await
         .unwrap();
@@ -1977,5 +2022,214 @@ mod tests {
 
         mgr.shutdown();
         assert!(!mgr.is_loaded());
+    }
+
+    /// Mic-mode stream lag is aligned with the VAD `MAX_VALLEY_LOOKBACK_FRAMES = 8` (4,096 samples).
+    #[test]
+    fn mic_stream_lag_aligned_with_vad_valley_window() {
+        assert_eq!(MIC_LOCAL_ASR_STREAM_LAG_SAMPLES, 4_096);
+        assert_eq!(MIC_LOCAL_ASR_STREAM_LAG_SAMPLES, 8 * 512);
+        assert_eq!(
+            MIC_LOCAL_ASR_STREAM_LAG_SAMPLES,
+            crate::mic::vad::MAX_VALLEY_LOOKBACK_FRAMES * crate::mic::vad::VAD_FRAME_SAMPLES
+        );
+        assert_eq!(
+            LocalAsrSessionParams::mic(None).stream_lag_samples,
+            MIC_LOCAL_ASR_STREAM_LAG_SAMPLES
+        );
+        assert_eq!(
+            LocalAsrSessionParams::audio(None).stream_lag_samples,
+            AUDIO_LOCAL_ASR_STREAM_LAG_SAMPLES
+        );
+    }
+
+    async fn recv_final(sess: &mut LocalAsrSession) -> LocalAsrEvent {
+        loop {
+            let ev = sess.recv_event().await.expect("session closed before Final");
+            if matches!(ev, LocalAsrEvent::Final { .. }) {
+                return ev;
+            }
+        }
+    }
+
+    /// `SetSilenceHold(true)` keeps all tentative trailing frames retractable so `SpeechEnd`
+    /// withdraws 100% of the VAD-trimmed tail noise before the 1,000 ms zero-padding flush.
+    #[tokio::test]
+    async fn silence_hold_prevents_any_trimmed_tail_noise_from_reaching_the_backend() {
+        const SPEECH: f32 = 0.25;
+        const NOISE: f32 = -0.75;
+
+        let dir = TempModelDir::new("hold");
+        let backend = MockBackend::new();
+        let cfg = LocalAsrConfig {
+            model_dir: Some(dir.0.clone()),
+            ..LocalAsrConfig::default()
+        };
+        let mgr = LocalAsrManager::with_backend(cfg, backend.clone()).unwrap();
+        let mut sess = mgr
+            .start_session_with_params(LocalAsrSessionParams::mic(Some(dir.0.clone())))
+            .unwrap();
+
+        let push_chunk = LOCAL_ASR_PUSH_CHUNK_SAMPLES;
+        let lag = MIC_LOCAL_ASR_STREAM_LAG_SAMPLES;
+        // 2,560 + 4,096 + 1,000 = 7,656 speech samples -> one interim feed of 3,560.
+        let speech_len = push_chunk + lag + 1_000;
+
+        for (idx, tail_frames) in [14usize, 34usize].into_iter().enumerate() {
+            let seg_seq = idx as u64 + 1;
+            backend.fed_all.lock().unwrap().clear();
+            backend.fed_before_finish.lock().unwrap().clear();
+            backend.accepted_before_finish.lock().unwrap().clear();
+
+            sess.send(LocalAsrInput::SpeechStart {
+                seg_seq,
+                segment_id: format!("seg-{seg_seq:06}"),
+                start_ms: 0,
+            })
+            .await
+            .unwrap();
+            sess.send(LocalAsrInput::AudioChunk {
+                pcm_s16le: vec![(SPEECH * 32767.0) as i16; speech_len],
+            })
+            .await
+            .unwrap();
+            // VAD entered MaybeSilence: hold incremental feeding.
+            sess.send(LocalAsrInput::SetSilenceHold(true)).await.unwrap();
+
+            let tail_samples = tail_frames * 512;
+            sess.send(LocalAsrInput::AudioChunk {
+                pcm_s16le: vec![(NOISE * 32767.0) as i16; tail_samples],
+            })
+            .await
+            .unwrap();
+            sess.send(LocalAsrInput::SpeechEnd {
+                end_ms: 900,
+                trim_tail_samples: tail_samples,
+                split_tail_samples: 0,
+            })
+            .await
+            .unwrap();
+
+            match recv_final(&mut sess).await {
+                LocalAsrEvent::Final { trimmed_pcm, .. } => {
+                    assert_eq!(
+                        trimmed_pcm.len(),
+                        speech_len,
+                        "trimmed_pcm must withdraw all {tail_samples} tail-noise samples"
+                    );
+                }
+                _ => unreachable!(),
+            }
+
+            let fed = backend.fed_before_finish.lock().unwrap().clone();
+            // `input_finished` is called AFTER the 1,000 ms zero pad, so it is included here.
+            assert_eq!(
+                fed.len(),
+                speech_len + LOCAL_ASR_TAIL_ZERO_PAD_SAMPLES,
+                "only the {speech_len} held speech samples may precede the 1,000 ms zero pad"
+            );
+            assert!(
+                fed[..speech_len].iter().all(|&s| (s - SPEECH).abs() < 1e-3),
+                "zero of the {tail_samples} trimmed tail-noise samples may reach the recognizer"
+            );
+            assert!(
+                fed[speech_len..].iter().all(|&s| s == 0.0),
+                "the final tail must be exactly 1,000 ms of zeros"
+            );
+
+            let all = backend.fed_all.lock().unwrap().clone();
+            assert_eq!(all.len(), fed.len());
+        }
+
+        sess.finish_input();
+        while sess.recv_event().await.is_some() {}
+        mgr.shutdown();
+    }
+
+    /// `SetSilenceHold(true) -> SetSilenceHold(false)` flushes every held frame (zero dropped audio).
+    #[tokio::test]
+    async fn silence_hold_resume_flushes_all_held_frames() {
+        const SPEECH: f32 = 0.25;
+        const NOISE: f32 = -0.75;
+
+        let dir = TempModelDir::new("resume");
+        let backend = MockBackend::new();
+        let cfg = LocalAsrConfig {
+            model_dir: Some(dir.0.clone()),
+            ..LocalAsrConfig::default()
+        };
+        let mgr = LocalAsrManager::with_backend(cfg, backend.clone()).unwrap();
+        let mut sess = mgr
+            .start_session_with_params(LocalAsrSessionParams::mic(Some(dir.0.clone())))
+            .unwrap();
+
+        let push_chunk = LOCAL_ASR_PUSH_CHUNK_SAMPLES;
+        let lag = MIC_LOCAL_ASR_STREAM_LAG_SAMPLES;
+        let speech_len = push_chunk + lag + 1_000;
+        sess.send(LocalAsrInput::SpeechStart {
+            seg_seq: 1,
+            segment_id: "seg-000001".into(),
+            start_ms: 0,
+        })
+        .await
+        .unwrap();
+        sess.send(LocalAsrInput::AudioChunk {
+            pcm_s16le: vec![(SPEECH * 32767.0) as i16; speech_len],
+        })
+        .await
+        .unwrap();
+        sess.send(LocalAsrInput::SetSilenceHold(true)).await.unwrap();
+
+        // 14 frames (448 ms) of intra-sentence audio held while the VAD was undecided.
+        let held = 14 * 512;
+        sess.send(LocalAsrInput::AudioChunk {
+            pcm_s16le: vec![(NOISE * 32767.0) as i16; held],
+        })
+        .await
+        .unwrap();
+
+        // Speech resumed -> hold released -> every held frame is flushed with zero loss.
+        sess.send(LocalAsrInput::SetSilenceHold(false)).await.unwrap();
+        sess.send(LocalAsrInput::SpeechEnd {
+            end_ms: 1_400,
+            trim_tail_samples: 0,
+            split_tail_samples: 0,
+        })
+        .await
+        .unwrap();
+
+        match recv_final(&mut sess).await {
+            LocalAsrEvent::Final { trimmed_pcm, .. } => {
+                assert_eq!(trimmed_pcm.len(), speech_len + held);
+            }
+            _ => unreachable!(),
+        }
+
+        let fed = backend.fed_before_finish.lock().unwrap().clone();
+        assert_eq!(
+            fed.len(),
+            speech_len + held + LOCAL_ASR_TAIL_ZERO_PAD_SAMPLES,
+            "resume must flush all {held} held samples with zero dropped audio"
+        );
+        assert!(
+            fed[..speech_len].iter().all(|&s| (s - SPEECH).abs() < 1e-3),
+            "speech samples must stay first and unmodified"
+        );
+        assert_eq!(
+            fed[speech_len..speech_len + held]
+                .iter()
+                .filter(|&&s| (s - NOISE).abs() < 1e-3)
+                .count(),
+            held,
+            "every held frame must be preserved in order"
+        );
+        assert!(
+            fed[speech_len + held..].iter().all(|&s| s == 0.0),
+            "the trailing 1,000 ms zero pad must stay last"
+        );
+
+        sess.finish_input();
+        while sess.recv_event().await.is_some() {}
+        mgr.shutdown();
     }
 }

@@ -1080,7 +1080,10 @@ impl AudioActiveSession {
                     }
                 }
                 CloudRefineResult::FatalConfig { code, message } => {
-                    diag_err = Some((code.to_owned(), message));
+                    eprintln!(
+                        "stenel-audio: branch-B cloud ASR paused globally ({code}): {message}"
+                    );
+                    diag_err = Some(asr_paused_diagnostic(code, &message));
                     if outcome.seg_seq >= *next_emit_seq {
                         emit_queue.insert(outcome.seg_seq, FinalEmitSlot::Skipped);
                     }
@@ -1281,7 +1284,10 @@ impl AudioActiveSession {
                 diag_err = Some((error_code::ASR_PAYLOAD_TOO_LARGE.to_owned(), msg.clone()));
             }
             CloudRefineResult::FatalConfig { code, message } => {
-                diag_err = Some(((*code).to_owned(), message.clone()));
+                eprintln!(
+                    "stenel-audio: cloud ASR paused globally ({code}): {message}"
+                );
+                diag_err = Some(asr_paused_diagnostic(code, message));
             }
             _ => {}
         }
@@ -2542,6 +2548,15 @@ pub async fn start_audio_session(
 // Audio Session Helper Functions (Zero-Regression from v2)
 // ============================================================================
 
+/// Canonical GLOBAL cloud-ASR circuit-breaker diagnostic: Emacs renders `asr_paused` as
+/// `[AUDIO·ASR-OFF]` / `[MIC·ASR-OFF]` instead of silently black-holing every later utterance.
+fn asr_paused_diagnostic(code: &str, message: &str) -> (String, String) {
+    (
+        error_code::ASR_PAUSED.to_owned(),
+        format!("云端 ASR 已暂停（{code}）: {message}"),
+    )
+}
+
 fn concat_overlap_pcm(overlap: &[i16], clean_pcm: &[i16]) -> Vec<i16> {
     if overlap.is_empty() {
         return clean_pcm.to_vec();
@@ -2970,6 +2985,16 @@ fn spawn_branch_a_dispatcher(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn global_fatal_config_maps_to_asr_paused_diagnostic() {
+        let (code, message) = asr_paused_diagnostic("asr_auth_failed", "invalid api key");
+        assert_eq!(code, error_code::ASR_PAUSED);
+        assert_eq!(code, "asr_paused");
+        assert!(message.contains("云端 ASR 已暂停"));
+        assert!(message.contains("asr_auth_failed"));
+        assert!(message.contains("invalid api key"));
+    }
 
     #[test]
     fn hard_cut_overlap_dedup_handles_cjk_english_reduplication_and_pure_tail() {

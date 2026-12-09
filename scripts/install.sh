@@ -9,7 +9,7 @@ set -euo pipefail
 #   install.sh [options]
 #
 # Options:
-#   --version <ver>       Helper version (default: from VERSION / Cargo.toml / 0.1.0)
+#   --version <ver>       Helper version (default: from VERSION / Cargo.toml / 0.2.0)
 #   --repo <owner/repo>   GitHub repository (default: Dragonshock/stenel)
 #   --install-dir <dir>   Helper install dir (default: ~/.config/emacs/var/stenel.noindex)
 #   --models-dir <dir>    Models root dir (default: ${XDG_DATA_HOME:-~/.local/share}/stenel/models)
@@ -59,7 +59,7 @@ usage() {
 Usage: $(basename "$0") [options]
 
 Options:
-  --version <ver>       Helper version (default: from VERSION / Cargo.toml / 0.1.0)
+  --version <ver>       Helper version (default: from VERSION / Cargo.toml / 0.2.0)
   --repo <owner/repo>   GitHub repository (default: ${REPO})
   --install-dir <dir>   Helper install dir (default: ~/.config/emacs/var/stenel.noindex)
   --models-dir <dir>    Models root dir (default: \${XDG_DATA_HOME:-~/.local/share}/stenel/models)
@@ -146,7 +146,7 @@ resolve_version() {
             return 0
         fi
     fi
-    printf '%s\n' "0.1.0"
+    printf '%s\n' "0.2.0"
 }
 
 manifest_lookup() {
@@ -630,6 +630,7 @@ ensure_all_models() {
     mkdir -p "${MODELS_DIR}"
     ensure_single_model silero_vad
     ensure_single_model gtcrn
+    ensure_single_model smart_turn
     ensure_paraformer_models
 }
 
