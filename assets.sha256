@@ -8,8 +8,8 @@
 #   real local model files / upstream releases.
 # - `silero_vad` is pinned to the immutable `assets-v1` release tag so Helper SemVer
 #   upgrades never break model downloads.
-# - `helper_release_v0.2.0` records the verified 64-hex SHA-256 digest from
-#   `dist.noindex/stenel-helper-v0.2.0-arm64-macos.tar.gz.sha256`.
+# - `helper_release_v0.3.0` records the verified 64-hex SHA-256 digest from
+#   `dist.noindex/stenel-helper-v0.3.0-arm64-macos.tar.gz.sha256`.
 
 # --- Shared Silero VAD 16 kHz ONNX (1,250,932 B) ---
 59892301a48e373121ff29ef512598b4e5ff7ebba1a461e05d490fb3c21b354b  silero_vad  silero_vad_16k.onnx  https://github.com/Dragonshock/stenel/releases/download/assets-v1/silero_vad_16k.onnx  -
@@ -29,5 +29,5 @@ e77603ac0c23dac3227dd2d7135b3a585cbee2679048aecfa886657d3ae1b534  gtcrn  gtcrn_s
 02d0059b66a8fcd20d711962943b37b59b499536077e6c3a42bb64c3d750455f  sherpa_archive  vendor/sherpa-onnx/sherpa-onnx-v2.0.3-osx-arm64-static-no-tts-lib.tar.bz2  https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.3/sherpa-onnx-v2.0.3-osx-arm64-static-no-tts-lib.tar.bz2  -
 1f738de63a206328253ff471edda96b011fa1bd6f2a028f82967a7761abc2edd  sherpa_header  vendor/sherpa-onnx/include/sherpa-onnx/c-api/c-api.h  https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/v2.0.3/sherpa-onnx/c-api/c-api.h  -
 
-# --- GitHub Release Prebuilt Helper Archive (v0.2.0 arm64 macOS) ---
-e06e9d66c86145a95cf591f6a4d03f0b5a588f06b7da987c3d01763e19e8d95d  helper_release_v0.2.0  stenel-helper-v0.2.0-arm64-macos.tar.gz  https://github.com/Dragonshock/stenel/releases/download/v0.2.0/stenel-helper-v0.2.0-arm64-macos.tar.gz  -
+# --- GitHub Release Prebuilt Helper Archive (v0.3.0 arm64 macOS) ---
+ed4bb8101557b1c6dd504f1071c43707dfc507cd3f9ae49df65bf70e88410fcd  helper_release_v0.3.0  stenel-helper-v0.3.0-arm64-macos.tar.gz  https://github.com/Dragonshock/stenel/releases/download/v0.3.0/stenel-helper-v0.3.0-arm64-macos.tar.gz  -

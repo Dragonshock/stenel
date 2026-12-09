@@ -22,11 +22,13 @@ use tokio::net::{TcpListener, UnixStream};
 
 use stenel_core::credentials::{ModelAssetPaths, ResolvedCredentials};
 use stenel_core::ipc::{
-    AudioProcessInfo, CaptureTarget, ClientCommand, ContextEntry, ContextOrigin, CorrectorState,
-    IpcPaths, ServerEvent, SessionMode, SessionState, StartAsrConfig, StartCorrectorConfig,
-    TargetFilter, TargetMode, error_code, resolve_darwin_user_temp_dir, serialize_audio_processes,
+    ASR_BACKEND_CLOUD, ASR_BACKEND_MLX, AsrBackend, AudioProcessInfo,
+    CaptureTarget, ClientCommand, ContextEntry, ContextOrigin, CorrectorState, IpcPaths,
+    ServerEvent, SessionMode, SessionState, StartAsrConfig, StartCorrectorConfig, TargetFilter,
+    TargetMode, error_code, resolve_darwin_user_temp_dir, serialize_audio_processes,
 };
 use stenel_core::local_asr::LocalAsrConfig;
+use stenel_core::mlx_asr::MlxAsrManager;
 use stenel_core::{
     CoreEngine, CoreEngineConfig, STENEL_EXIT_REASON_CLIENT_EOF, STENEL_EXIT_REASON_IDLE_TIMEOUT,
     STENEL_EXIT_REASON_SHUTDOWN_CMD, STENEL_OK, StenelAudioControlCallbacks, StenelControlBridge,
@@ -564,6 +566,11 @@ async fn list_audio_processes_and_update_targets_roundtrip() {
             mode: SessionMode::Audio,
             asr: StartAsrConfig {
                 model: "qwen-audio-3.0-asr-flash".into(),
+                backend: AsrBackend::Cloud,
+                mlx_model: None,
+                language: None,
+                hotwords_path: None,
+                hotwords: Vec::new(),
             },
             corrector: StartCorrectorConfig { model: None },
             models_dir: None,
@@ -605,6 +612,11 @@ async fn list_audio_processes_and_update_targets_roundtrip() {
             mode: SessionMode::Mic,
             asr: StartAsrConfig {
                 model: "qwen-audio-3.0-asr-flash".into(),
+                backend: AsrBackend::Cloud,
+                mlx_model: None,
+                language: None,
+                hotwords_path: None,
+                hotwords: Vec::new(),
             },
             corrector: StartCorrectorConfig { model: None },
             models_dir: None,
@@ -718,6 +730,11 @@ async fn offline_degradation_mic_and_audio_reuse_shared_paraformer() {
             mode: SessionMode::Mic,
             asr: StartAsrConfig {
                 model: "qwen-audio-3.0-asr-flash".into(),
+                backend: AsrBackend::Cloud,
+                mlx_model: None,
+                language: None,
+                hotwords_path: None,
+                hotwords: Vec::new(),
             },
             corrector: StartCorrectorConfig {
                 model: Some("deepseek-v4.1-flash-1017".into()),
@@ -807,6 +824,11 @@ async fn offline_degradation_mic_and_audio_reuse_shared_paraformer() {
             mode: SessionMode::Audio,
             asr: StartAsrConfig {
                 model: "qwen-audio-3.0-asr-flash".into(),
+                backend: AsrBackend::Cloud,
+                mlx_model: None,
+                language: None,
+                hotwords_path: None,
+                hotwords: Vec::new(),
             },
             corrector: StartCorrectorConfig {
                 model: Some("deepseek-v4.1-flash-1017".into()),
@@ -931,6 +953,11 @@ async fn audio_progressive_rev101_rev102_and_zero_ms_stop_with_drain() {
             mode: SessionMode::Audio,
             asr: StartAsrConfig {
                 model: "qwen-audio-3.0-asr-flash".into(),
+                backend: AsrBackend::Cloud,
+                mlx_model: None,
+                language: None,
+                hotwords_path: None,
+                hotwords: Vec::new(),
             },
             corrector: StartCorrectorConfig {
                 model: Some("deepseek-v4.1-flash-1017".into()),
@@ -986,6 +1013,11 @@ async fn audio_progressive_rev101_rev102_and_zero_ms_stop_with_drain() {
             mode: SessionMode::Mic,
             asr: StartAsrConfig {
                 model: "qwen-audio-3.0-asr-flash".into(),
+                backend: AsrBackend::Cloud,
+                mlx_model: None,
+                language: None,
+                hotwords_path: None,
+                hotwords: Vec::new(),
             },
             corrector: StartCorrectorConfig { model: None },
             models_dir: None,
@@ -1060,7 +1092,7 @@ async fn audio_progressive_rev101_rev102_and_zero_ms_stop_with_drain() {
         Some(ServerEvent::Status {
             state: SessionState::Stopped,
             ..
-        })
+})
     ));
 
     // Verify UtteranceFinal omitted timestamps AND rev=102 correction arrived strictly before Stopped!
@@ -1310,6 +1342,11 @@ async fn mic_progressive_two_step_writeback_rev101_then_rev102() {
             mode: SessionMode::Mic,
             asr: StartAsrConfig {
                 model: "qwen-audio-3.0-asr-flash".into(),
+                backend: AsrBackend::Cloud,
+                mlx_model: None,
+                language: None,
+                hotwords_path: None,
+                hotwords: Vec::new(),
             },
             corrector: StartCorrectorConfig {
                 model: Some("deepseek-v4.1-flash-1017".into()),
@@ -1380,7 +1417,7 @@ async fn mic_progressive_two_step_writeback_rev101_then_rev102() {
         Some(ServerEvent::Status {
             state: SessionState::Stopped,
             ..
-        })
+})
     ));
 
     assert_eq!(bridge.mic_starts.load(Ordering::Acquire), 1);
@@ -1491,6 +1528,11 @@ async fn mic_global_401_emits_non_fatal_asr_paused() {
             mode: SessionMode::Mic,
             asr: StartAsrConfig {
                 model: "qwen-audio-3.0-asr-flash".into(),
+                backend: AsrBackend::Cloud,
+                mlx_model: None,
+                language: None,
+                hotwords_path: None,
+                hotwords: Vec::new(),
             },
             corrector: StartCorrectorConfig { model: None },
             models_dir: None,
@@ -1728,4 +1770,423 @@ fn c_abi_full_lifecycle_smoke_test() {
         std::env::remove_var("STENEL_IPC_SOCKET_DIR");
         std::env::remove_var("STENEL_IDLE_EXIT_SECS");
     }
+}
+
+// ============================================================================
+// Local MLX Qwen3-ASR Backend (Wave 2 end-to-end)
+// ============================================================================
+
+/// Locate a `python3` interpreter for the `--mock` MLX sidecar (zero network, zero MLX deps).
+fn system_python3() -> Option<PathBuf> {
+    if let Some(raw) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&raw) {
+            let candidate = dir.join("python3");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    let fallback = PathBuf::from("/usr/bin/python3");
+    fallback.is_file().then_some(fallback)
+}
+
+fn mlx_sidecar_script() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("scripts")
+        .join("stenel-mlx-asr.py")
+}
+
+/// Managed `--mock --no-warmup` sidecar (stdlib only: no MLX weights, no network).
+fn mock_mlx_manager(python: PathBuf) -> MlxAsrManager {
+    MlxAsrManager::with_overrides(
+        Some(python),
+        Some(mlx_sidecar_script()),
+        vec!["--mock".to_owned(), "--no-warmup".to_owned()],
+        60,
+        Duration::from_secs(15),
+    )
+}
+
+fn process_alive(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .arg("-0")
+        .arg(pid.to_string())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+fn wait_until_process_dead(pid: u32, grace: Duration) -> bool {
+    let deadline = Instant::now() + grace;
+    while Instant::now() < deadline {
+        if !process_alive(pid) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    !process_alive(pid)
+}
+
+/// Offline local MLX backend end-to-end: **no cloud key at all**, `backend: "mlx"`,
+/// `language: "zh"` + hotwords `Emacs`/`stenel` -> the sidecar refines at `rev=101` with
+/// `mock[Chinese]` and echoes both hotwords, `status.asr_backend == "mlx"`,
+/// `offline_local_only == false`, and `shutdown` leaves **zero** sidecar processes behind.
+#[tokio::test]
+async fn mic_local_mlx_backend_works_offline_with_language_hotwords_and_clean_shutdown() {
+    let Some(models_dir) = test_models_dir_with_silero() else {
+        eprintln!("skipping test: silero_vad_16k.onnx not present");
+        return;
+    };
+    let Some(paraformer_dir) = ModelAssetPaths::resolve(Some(&models_dir), None).paraformer_dir
+    else {
+        eprintln!("skipping test: Paraformer INT8 model not present on machine");
+        return;
+    };
+    let Some(python) = system_python3() else {
+        eprintln!("skipping test: no python3 interpreter available");
+        return;
+    };
+    if !mlx_sidecar_script().is_file() {
+        eprintln!("skipping test: scripts/stenel-mlx-asr.py not present");
+        return;
+    }
+
+    let mlx_manager = Arc::new(mock_mlx_manager(python));
+    let td = TempIpcDir::new("mic-mlx");
+    let mut cfg = CoreEngineConfig::new("0.1.0", None);
+    cfg.idle_exit_timeout = Some(Duration::from_secs(60));
+    cfg.default_models_dir = Some(models_dir);
+    // Absolutely NO cloud keys: the local MLX sidecar must carry the session on its own.
+    cfg.credentials_override = Some(ResolvedCredentials {
+        asr_api_key: None,
+        asr_base_url: "http://127.0.0.1:1".into(),
+        correction_api_key: None,
+        correction_api_base: "http://127.0.0.1:1".into(),
+        matched_file: None,
+    });
+    cfg.local_asr_config = Some(LocalAsrConfig::new(paraformer_dir));
+    cfg.mlx_asr_manager = Some(Arc::clone(&mlx_manager));
+    let engine = CoreEngine::new(cfg).unwrap();
+    let bridge = RecordingBridge::new();
+    let paths = engine
+        .start_ipc(
+            IpcPaths::from_socket_dir(&td.0).unwrap(),
+            bridge.clone(),
+            Arc::new(AtomicBool::new(true)),
+        )
+        .unwrap();
+
+    let mut client = TestClient::connect(&paths.socket_path).await;
+    let _ = client.recv_event(Duration::from_secs(1)).await.unwrap();
+
+    client
+        .send(&ClientCommand::StartSession {
+            session_id: "m-mlx".into(),
+            mode: SessionMode::Mic,
+            asr: StartAsrConfig {
+                model: "qwen-audio-3.0-asr-flash".into(),
+                backend: AsrBackend::Mlx,
+                mlx_model: Some("mlx-community/Qwen3-ASR-1.7B-8bit".into()),
+                language: Some("zh".into()),
+                hotwords_path: None,
+                hotwords: vec!["Emacs".into(), "stenel".into()],
+            },
+            corrector: StartCorrectorConfig {
+                model: Some("deepseek-v4.1-flash-1017".into()),
+            },
+            models_dir: None,
+            credentials_path: None,
+            initial_context: Vec::new(),
+            target_mode: TargetMode::GlobalExcludeSelf,
+            target_filter: TargetFilter::None,
+        })
+        .await;
+
+    let start_evs = client
+        .recv_until(Duration::from_secs(10), |e| {
+            matches!(
+                e,
+                ServerEvent::Status {
+                    state: SessionState::Recording,
+                    ..
+                }
+            )
+        })
+        .await;
+    assert!(
+        start_evs.iter().any(|e| matches!(
+            e,
+            ServerEvent::Status {
+                mode: Some(SessionMode::Mic),
+                state: SessionState::Recording,
+                offline_local_only: false,
+                asr_backend: Some(label),
+                ..
+            } if label == ASR_BACKEND_MLX
+        )),
+        "mic status must report asr_backend=\"mlx\" with offline_local_only=false: {start_evs:?}"
+    );
+    assert!(
+        !start_evs.iter().any(|e| matches!(
+            e,
+            ServerEvent::Error { code, .. } if code == error_code::MLX_UNAVAILABLE
+        )),
+        "a working local MLX sidecar must not emit mlx_unavailable: {start_evs:?}"
+    );
+
+    let endpoint = mlx_manager
+        .active_endpoint()
+        .expect("the mock MLX sidecar must be running");
+    assert!(endpoint.base_url.starts_with("http://127.0.0.1:"));
+    assert!(process_alive(endpoint.pid), "sidecar pid must be alive");
+
+    // Warm the Paraformer recognizer, then push real speech through the full pipeline.
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    push_mic_speech(&engine).await;
+
+    let live_evs = wait_for_event(&mut client, Duration::from_secs(20), |e| {
+        matches!(
+            e,
+            ServerEvent::Correction {
+                revision: 101,
+                ..
+            }
+        )
+    })
+    .await;
+    let refined = live_evs
+        .iter()
+        .find_map(|e| match e {
+            ServerEvent::Correction {
+                revision: 101,
+                corrected_text,
+                ..
+            } => Some(corrected_text.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("expected a rev=101 MLX refinement, got {live_evs:?}"));
+    assert!(
+        refined.contains("mock[Chinese]"),
+        "language=zh must reach the sidecar as Chinese: {refined}"
+    );
+    assert!(
+        refined.contains("Emacs") && refined.contains("stenel"),
+        "static hotwords must be anchored on the very first refined sentence: {refined}"
+    );
+
+    client
+        .send(&ClientCommand::StopSession {
+            session_id: "m-mlx".into(),
+            drain_corrections: true,
+        })
+        .await;
+    let stop_evs = client
+        .recv_until(Duration::from_secs(15), |e| {
+            matches!(
+                e,
+                ServerEvent::Status {
+                    state: SessionState::Stopped,
+                    ..
+                }
+            )
+        })
+        .await;
+    assert!(
+        stop_evs.iter().any(|e| matches!(
+            e,
+            ServerEvent::Status {
+                state: SessionState::Stopped,
+                asr_backend: Some(label),
+                ..
+            } if label == ASR_BACKEND_MLX
+        )),
+        "frozen/stopped status must keep reporting asr_backend=\"mlx\": {stop_evs:?}"
+    );
+
+    // Zero-orphan exit: `engine.shutdown()` must reap the MLX sidecar (0 processes / 0 MB GPU).
+    engine.shutdown();
+    assert!(
+        wait_until_process_dead(endpoint.pid, Duration::from_secs(5)),
+        "MLX sidecar {} survived engine.shutdown()",
+        endpoint.pid
+    );
+    assert!(
+        mlx_manager.active_endpoint().is_none(),
+        "no managed sidecar may remain after shutdown"
+    );
+}
+
+/// `backend: "mlx"` with a broken interpreter must surface a **non-fatal** `mlx_unavailable`
+/// diagnostic and keep the session alive on the cloud gateway (`asr_backend == "cloud"`).
+#[tokio::test]
+async fn mic_mlx_unavailable_gracefully_falls_back_to_cloud_asr() {
+    let Some(models_dir) = test_models_dir_with_silero() else {
+        eprintln!("skipping test: silero_vad_16k.onnx not present");
+        return;
+    };
+    if !mlx_sidecar_script().is_file() {
+        eprintln!("skipping test: scripts/stenel-mlx-asr.py not present");
+        return;
+    }
+
+    let (mock_url, mock_task) = spawn_mock_gateway(
+        "云端回退识别成功".to_owned(),
+        Duration::from_millis(80),
+        "{}".to_owned(),
+        Duration::from_millis(10),
+    )
+    .await;
+
+    // Deliberately broken interpreter path: `ensure_ready` fails with `PythonMissing`.
+    let broken = MlxAsrManager::with_overrides(
+        Some(PathBuf::from("/nonexistent/stenel-mlx-python3")),
+        Some(mlx_sidecar_script()),
+        vec!["--mock".to_owned(), "--no-warmup".to_owned()],
+        60,
+        Duration::from_secs(5),
+    );
+    let broken_manager = Arc::new(broken);
+
+    let td = TempIpcDir::new("mic-mlx-fallback");
+    let mut cfg = CoreEngineConfig::new("0.1.0", None);
+    cfg.idle_exit_timeout = Some(Duration::from_secs(60));
+    cfg.default_models_dir = Some(models_dir);
+    cfg.credentials_override = Some(ResolvedCredentials {
+        asr_api_key: Some("test-key".into()),
+        asr_base_url: mock_url.clone(),
+        correction_api_key: None,
+        correction_api_base: mock_url,
+        matched_file: None,
+    });
+    // Cloud-only mic pipeline (no Paraformer dependency): the gateway must finish the job.
+    cfg.local_asr_config = None;
+    cfg.mlx_asr_manager = Some(Arc::clone(&broken_manager));
+    let engine = CoreEngine::new(cfg).unwrap();
+    let bridge = RecordingBridge::new();
+    let paths = engine
+        .start_ipc(
+            IpcPaths::from_socket_dir(&td.0).unwrap(),
+            bridge.clone(),
+            Arc::new(AtomicBool::new(true)),
+        )
+        .unwrap();
+
+    let mut client = TestClient::connect(&paths.socket_path).await;
+    let _ = client.recv_event(Duration::from_secs(1)).await.unwrap();
+
+    client
+        .send(&ClientCommand::StartSession {
+            session_id: "m-mlx-fb".into(),
+            mode: SessionMode::Mic,
+            asr: StartAsrConfig {
+                model: "qwen-audio-3.0-asr-flash".into(),
+                backend: AsrBackend::Mlx,
+                mlx_model: Some("mlx-community/Qwen3-ASR-1.7B-8bit".into()),
+                language: Some("zh".into()),
+                hotwords_path: None,
+                hotwords: Vec::new(),
+            },
+            corrector: StartCorrectorConfig { model: None },
+            models_dir: None,
+            credentials_path: None,
+            initial_context: Vec::new(),
+            target_mode: TargetMode::GlobalExcludeSelf,
+            target_filter: TargetFilter::None,
+        })
+        .await;
+
+    let start_evs = client
+        .recv_until(Duration::from_secs(10), |e| {
+            matches!(
+                e,
+                ServerEvent::Status {
+                    state: SessionState::Recording,
+                    ..
+                }
+            )
+        })
+        .await;
+    assert!(
+        start_evs.iter().any(|e| matches!(
+            e,
+            ServerEvent::Error {
+                code,
+                fatal: false,
+                ..
+            } if code == error_code::MLX_UNAVAILABLE
+        )),
+        "a broken MLX setup must emit a non-fatal mlx_unavailable diagnostic: {start_evs:?}"
+    );
+    assert!(
+        start_evs.iter().any(|e| matches!(
+            e,
+            ServerEvent::Status {
+                mode: Some(SessionMode::Mic),
+                state: SessionState::Recording,
+                asr_backend: Some(label),
+                ..
+            } if label == ASR_BACKEND_CLOUD
+        )),
+        "the session must fall back to the cloud gateway: {start_evs:?}"
+    );
+    assert!(
+        !start_evs.iter().any(|e| matches!(
+            e,
+            ServerEvent::Error { fatal: true, .. }
+        )),
+        "mlx_unavailable must never be fatal: {start_evs:?}"
+    );
+    assert!(broken_manager.active_endpoint().is_none());
+
+    // The cloud gateway still transcribes end-to-end after the graceful fallback.
+    push_mic_speech(&engine).await;
+    let live_evs = wait_for_event(&mut client, Duration::from_secs(20), |e| {
+        matches!(
+            e,
+            ServerEvent::UtteranceFinal {
+                revision: 100,
+                ..
+            }
+        )
+    })
+    .await;
+    assert!(
+        live_evs.iter().any(|e| matches!(
+            e,
+            ServerEvent::UtteranceFinal { text, .. } if text.contains("云端回退识别成功")
+        )),
+        "cloud fallback must still transcribe: {live_evs:?}"
+    );
+
+    client
+        .send(&ClientCommand::StopSession {
+            session_id: "m-mlx-fb".into(),
+            drain_corrections: false,
+        })
+        .await;
+    let stop_evs = client
+        .recv_until(Duration::from_secs(10), |e| {
+            matches!(
+                e,
+                ServerEvent::Status {
+                    state: SessionState::Stopped,
+                    ..
+                }
+            )
+        })
+        .await;
+    assert!(
+        stop_evs.iter().any(|e| matches!(
+            e,
+            ServerEvent::Status {
+                state: SessionState::Stopped,
+                asr_backend: Some(label),
+                ..
+            } if label == ASR_BACKEND_CLOUD
+        )),
+        "stopped status must keep the resolved cloud backend: {stop_evs:?}"
+    );
+
+    mock_task.abort();
+    engine.shutdown();
 }

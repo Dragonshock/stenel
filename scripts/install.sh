@@ -9,7 +9,7 @@ set -euo pipefail
 #   install.sh [options]
 #
 # Options:
-#   --version <ver>       Helper version (default: from VERSION / Cargo.toml / 0.2.0)
+#   --version <ver>       Helper version (default: from VERSION / Cargo.toml / 0.3.0)
 #   --repo <owner/repo>   GitHub repository (default: Dragonshock/stenel)
 #   --install-dir <dir>   Helper install dir (default: ~/.config/emacs/var/stenel.noindex)
 #   --models-dir <dir>    Models root dir (default: ${XDG_DATA_HOME:-~/.local/share}/stenel/models)
@@ -23,6 +23,9 @@ set -euo pipefail
 #   --skip-models         Install Helper only; skip model verification/download
 #   --source-fallback     Fall back to local source build (build-app.sh) if Release download fails
 #   --verify-only         Verify existing models without downloading anything
+#   --mlx                 Install/update the local MLX Qwen3-ASR runtime + weights (macOS arm64)
+#   --mlx-model <repo>    MLX model repo or local snapshot path for --mlx
+#   --mlx-verify-only     Verify the MLX venv + cached weights only (no download, no install)
 
 resolve_script_dir() {
     local src="${BASH_SOURCE[0]}"
@@ -53,13 +56,22 @@ MODELS_ONLY=0
 SKIP_MODELS=0
 SOURCE_FALLBACK=0
 VERIFY_ONLY=0
+MLX_MODE=0
+MLX_VERIFY_ONLY=0
+MLX_MODEL="${STENEL_MLX_MODEL:-mlx-community/Qwen3-ASR-1.7B-8bit}"
+MLX_PACKAGE="mlx-qwen3-asr==0.4.4"
+STENEL_LOCAL_DATA_DIR="${XDG_DATA_HOME:-${HOME}/.local/share}/stenel"
+MLX_VENV_DIR="${STENEL_MLX_VENV_DIR:-${STENEL_LOCAL_DATA_DIR}/mlx-venv}"
+MLX_VENV_PYTHON="${MLX_VENV_DIR}/bin/python"
+MLX_SCRIPT_SRC="${REPO_ROOT}/scripts/stenel-mlx-asr.py"
+MLX_SCRIPT_TARGET="${STENEL_LOCAL_DATA_DIR}/stenel-mlx-asr.py"
 
 usage() {
     cat <<EOF
 Usage: $(basename "$0") [options]
 
 Options:
-  --version <ver>       Helper version (default: from VERSION / Cargo.toml / 0.2.0)
+  --version <ver>       Helper version (default: from VERSION / Cargo.toml / 0.3.0)
   --repo <owner/repo>   GitHub repository (default: ${REPO})
   --install-dir <dir>   Helper install dir (default: ~/.config/emacs/var/stenel.noindex)
   --models-dir <dir>    Models root dir (default: \${XDG_DATA_HOME:-~/.local/share}/stenel/models)
@@ -73,6 +85,10 @@ Options:
   --skip-models         Install Helper only; skip models
   --source-fallback     Build Helper locally via build-app.sh if Release download fails
   --verify-only         Verify models only without downloading
+  --mlx                 Install/update the local MLX Qwen3-ASR runtime + weights (macOS arm64)
+  --mlx-model <repo>    MLX model repo or local snapshot path for --mlx
+                        (default: mlx-community/Qwen3-ASR-1.7B-8bit)
+  --mlx-verify-only     Verify the MLX venv + cached weights only (no download, no install)
   -h, --help            Show this help message
 EOF
 }
@@ -107,6 +123,16 @@ while [[ $# -gt 0 ]]; do
             SOURCE_FALLBACK=1; shift ;;
         --verify-only)
             VERIFY_ONLY=1; shift ;;
+        --mlx)
+            MLX_MODE=1; shift ;;
+        --mlx-model)
+            if [[ $# -lt 2 ]]; then
+                echo "error: --mlx-model requires a repo or path argument" >&2
+                exit 2
+            fi
+            MLX_MODEL="$2"; MLX_MODE=1; shift 2 ;;
+        --mlx-verify-only)
+            MLX_VERIFY_ONLY=1; shift ;;
         -h|--help)
             usage; exit 0 ;;
         *)
@@ -124,7 +150,7 @@ case "${SOURCE_MODE}" in
         ;;
 esac
 
-if [[ ! -f "${MANIFEST}" ]]; then
+if [[ "${MLX_MODE}" -eq 0 ]] && [[ "${MLX_VERIFY_ONLY}" -eq 0 ]] && [[ ! -f "${MANIFEST}" ]]; then
     echo "error: missing asset manifest at ${MANIFEST}" >&2
     exit 1
 fi
@@ -146,7 +172,7 @@ resolve_version() {
             return 0
         fi
     fi
-    printf '%s\n' "0.2.0"
+    printf '%s\n' "0.3.0"
 }
 
 manifest_lookup() {
@@ -413,6 +439,137 @@ install_helper() {
     echo "Installed Helper: ${final_app_real} (VERSION=${version})"
 }
 
+# ============================================================================
+# Local MLX Qwen3-ASR runtime (`--mlx` / `--mlx-model` / `--mlx-verify-only`)
+# ============================================================================
+#
+# Everything lives under ${XDG_DATA_HOME:-~/.local/share}/stenel so the Helper keeps its
+# single-binary footprint: an isolated uv-managed venv (no system Python pollution), a copy of
+# scripts/stenel-mlx-asr.py, and the HuggingFace weight snapshot in the shared HF cache.
+
+require_mlx_platform() {
+    if [[ "$(uname -s)" != "Darwin" ]] || [[ "$(uname -m)" != "arm64" ]]; then
+        echo "error: the local MLX Qwen3-ASR runtime requires macOS Apple Silicon (arm64)" >&2
+        exit 1
+    fi
+}
+
+install_mlx_sidecar_script() {
+    if [[ ! -f "${MLX_SCRIPT_SRC}" ]]; then
+        echo "error: missing MLX sidecar script at ${MLX_SCRIPT_SRC}" >&2
+        return 1
+    fi
+    mkdir -p "${STENEL_LOCAL_DATA_DIR}"
+    cp "${MLX_SCRIPT_SRC}" "${MLX_SCRIPT_TARGET}"
+    chmod 0755 "${MLX_SCRIPT_TARGET}"
+    echo "Installed MLX sidecar script: ${MLX_SCRIPT_TARGET}"
+}
+
+install_mlx_runtime() {
+    require_mlx_platform
+    mkdir -p "${STENEL_LOCAL_DATA_DIR}"
+
+    if [[ -x "${MLX_VENV_PYTHON}" ]]; then
+        echo "==> Reusing existing MLX venv: ${MLX_VENV_DIR}"
+    elif command -v uv >/dev/null 2>&1; then
+        echo "==> Creating isolated MLX venv with uv: ${MLX_VENV_DIR}"
+        uv venv "${MLX_VENV_DIR}"
+    else
+        echo "warn: 'uv' not found; install it (https://docs.astral.sh/uv/) or rely on the python3 -m venv fallback below." >&2
+        if ! command -v python3 >/dev/null 2>&1; then
+            echo "error: neither 'uv' nor 'python3' is available; cannot create ${MLX_VENV_DIR}" >&2
+            exit 1
+        fi
+        echo "==> Creating isolated MLX venv with python3 -m venv: ${MLX_VENV_DIR}"
+        python3 -m venv "${MLX_VENV_DIR}"
+    fi
+
+    if [[ ! -x "${MLX_VENV_PYTHON}" ]]; then
+        echo "error: venv interpreter missing at ${MLX_VENV_PYTHON}" >&2
+        exit 1
+    fi
+
+    echo "==> Installing ${MLX_PACKAGE} into ${MLX_VENV_DIR}..."
+    if command -v uv >/dev/null 2>&1; then
+        uv pip install --python "${MLX_VENV_PYTHON}" "${MLX_PACKAGE}"
+    else
+        "${MLX_VENV_PYTHON}" -m pip install --upgrade pip
+        "${MLX_VENV_PYTHON}" -m pip install "${MLX_PACKAGE}"
+    fi
+
+    install_mlx_sidecar_script
+
+    echo "==> Pre-downloading MLX weights: ${MLX_MODEL}"
+    STENEL_MLX_MODEL_REPO="${MLX_MODEL}" "${MLX_VENV_PYTHON}" - <<'PY'
+import os
+import sys
+
+repo = os.environ["STENEL_MLX_MODEL_REPO"]
+if os.path.isdir(repo):
+    print("Using local MLX model directory: %s" % repo)
+    raise SystemExit(0)
+try:
+    from huggingface_hub import snapshot_download
+
+    path = snapshot_download(repo)
+except Exception as exc:  # network down, bad repo id, disk full, ...
+    print("error: failed to download %s: %s" % (repo, exc), file=sys.stderr)
+    raise SystemExit(1)
+print("Cached MLX model snapshot: %s" % path)
+PY
+}
+
+verify_mlx_runtime() {
+    local failed=0
+
+    if [[ -x "${MLX_VENV_PYTHON}" ]]; then
+        echo "MLX venv: ${MLX_VENV_DIR} (OK)"
+    else
+        echo "error: MLX venv interpreter not found at ${MLX_VENV_PYTHON} (run --mlx)" >&2
+        failed=1
+    fi
+
+    if [[ -f "${MLX_SCRIPT_TARGET}" ]]; then
+        echo "MLX sidecar script: ${MLX_SCRIPT_TARGET} (OK)"
+    else
+        echo "error: MLX sidecar script not found at ${MLX_SCRIPT_TARGET} (run --mlx)" >&2
+        failed=1
+    fi
+
+    if [[ "${failed}" -eq 0 ]]; then
+        echo "==> Verifying MLX imports and cached weights for ${MLX_MODEL} (offline)..."
+        if ! STENEL_MLX_MODEL_REPO="${MLX_MODEL}" "${MLX_VENV_PYTHON}" - <<'PY'
+import os
+import sys
+
+repo = os.environ["STENEL_MLX_MODEL_REPO"]
+try:
+    import mlx.core  # noqa: F401  (Metal backend smoke check)
+    import mlx_qwen3_asr  # noqa: F401
+    if os.path.isdir(repo):
+        path = repo
+    else:
+        from huggingface_hub import snapshot_download
+
+        path = snapshot_download(repo, local_files_only=True)
+except Exception as exc:
+    print("error: MLX runtime verify failed: %s" % exc, file=sys.stderr)
+    raise SystemExit(1)
+print("MLX runtime: OK (%s -> %s)" % (repo, path))
+PY
+        then
+            failed=1
+        fi
+    fi
+
+    if [[ "${failed}" -ne 0 ]]; then
+        echo "MLX runtime verify: FAIL" >&2
+        return 1
+    fi
+    echo "MLX runtime verify: PASS"
+    return 0
+}
+
 # Link an already-verified local model file into target (prefer hard link, fall back to symlink).
 reuse_verified_local_file() {
     local candidate="$1"
@@ -633,6 +790,17 @@ ensure_all_models() {
     ensure_single_model smart_turn
     ensure_paraformer_models
 }
+
+if [[ "${MLX_VERIFY_ONLY}" -eq 1 ]]; then
+    verify_mlx_runtime
+    exit 0
+fi
+
+if [[ "${MLX_MODE}" -eq 1 ]]; then
+    install_mlx_runtime
+    verify_mlx_runtime
+    exit 0
+fi
 
 if [[ "${VERIFY_ONLY}" -eq 1 ]]; then
     ensure_all_models

@@ -6,9 +6,65 @@
 - **`stenel-audio`**：全局系统音频（视频/浏览器/播放器）采集，**Tap-Only、零麦克风 API**，GTCRN 降噪侧链。
 - **`stenel-app`**：从当前正在发声的进程里挑一个 App 定向采集（同样零麦克风 API）。
 - **就地三方合并**：流式本地 Paraformer INT8 预览 + **渐进两步回写**（`rev=101` 云端 ASR 先落地 → `rev=102` 跨句微批 LLM 纠错），差异以 hunk 形式叠加在原位文本上，`M-x stenel-accept-hunk` 逐块定稿。
+- **本地 MLX 高精后端（可选）**：Apple Silicon 上由独立 `uv` 环境托管 `mlx-qwen3-asr`，Metal GPU 跑 **`Qwen3-ASR-1.7B-8bit`**（3 s 普通话+英文专词句子约 **0.39 s**，RTF ≈ 0.13）；`M-x stenel-install-mlx` 一键安装，不装就自动回退云端/本地 Paraformer。
+- **普通话优先 + 统一热词表**：`stenel-mic-asr-language` 默认 `"zh"`（普通话强锚定，句中英文专名照常原样输出）；`~/.config/stenel/hotwords.txt` 一份热词表同时注入 ASR 与 LLM 纠错，杜绝「第一阶段拼对、第二阶段改错」。
 - **0 ms 启动开销**：纯 Elisp autoload 命令，无 `:pre-build`、无 `load` 期副作用、零默认键位。
 - **不可见**：Helper 只装在 `.noindex` 目录中（Spotlight/Alfred 不索引），`LSUIElement = true`（Dock 无图标）。
 - **零常驻**：空闲 **60 秒**自动退出，退出后 **0 个后台进程 / 0 MB RSS**。
+
+## v0.3.0 关键改进：本地 MLX `Qwen3-ASR-1.7B`（Apple Silicon Metal GPU）
+
+> 协议向后兼容：`start_session` 新增的 `backend` / `mlx_model` / `language` / `hotwords_path` / `hotwords` 全部为可选字段，`status` 新增的 `asr_backend` 也是可选字段，旧的 Helper 与旧的桌面配置行为不变。
+
+### 三个后端，自动择优
+
+| `stenel-asr-backend` | 行为 | mode line |
+| --- | --- | --- |
+| `auto`（默认） | 已装本地 MLX 就用本机 Metal GPU，否则云端网关，再否则纯本地 Paraformer | `[MIC·MLX]` / `[MIC·AEC]` / `[MIC·OFFLINE]` |
+| `mlx` | 强制本机 MLX；起不来只发一条非致命 `mlx_unavailable`，绝不阻断录音 | `[MIC·MLX]` |
+| `cloud` | 维持原云端 HTTP 网关行为 | `[MIC·AEC]` |
+
+- **一键安装独立运行时**（自建 `uv` venv，不污染系统 Python、不加任何 `.app`、不影响 TCC 身份）：
+
+  ```elisp
+  M-x stenel-install-mlx                    ; 默认安装 mlx-community/Qwen3-ASR-1.7B-8bit
+  ;; 换模型（如 4-bit 1.61 GB / 0.6B，加 C-u 前缀提示输入）：
+  C-u M-x stenel-install-mlx RET mlx-community/Qwen3-ASR-1.7B-4bit
+  ```
+
+  ```bash
+  ./scripts/install.sh --mlx                       # 同上（命令行等价）
+  ./scripts/install.sh --mlx --mlx-model mlx-community/Qwen3-ASR-1.7B-4bit
+  ./scripts/install.sh --mlx-verify-only           # 只校验已装运行时
+  ```
+
+- **零常驻**：`StenelHelper` 通过 `stdin` 匿名管道持有 MLX 子进程租约，Helper 退出或被 `kill -9` 时管道 EOF，子进程 **< 50 ms** 内退出；停录空闲 60 s 后自动销毁，**0 MB / 0 进程**。
+- **量级参考**（Apple M2 Pro 16 GB 实机）：权重 2.47 GB、活跃 GPU 2.49 GB、峰值 3.23 GB；缓存冷启动约 1.6 s + 0.5 s 预热；12 s 密集专词音频 **0.80 s**（RTF = 0.066）。
+
+### 普通话优先
+
+- `stenel-mic-asr-language` 默认 `"zh"`：既强锚定普通话，又完整保留句中英文专有名词（实测 7/7 专名 100% 正确）；设为 `nil` 即自动语种，或填 `"en"` / `"yue"`。
+- `stenel-audio-asr-language` 默认 `nil`（视频/网课中英混杂，交给模型自动判定）。
+
+### 统一英文专名热词表
+
+一份文件同时喂给第一阶段 ASR（`system` 上下文）与第二阶段 LLM 纠错（`[GLOSSARY]` 区块），**会话第一句就生效**：
+
+```bash
+mkdir -p ~/.config/stenel
+$EDITOR ~/.config/stenel/hotwords.txt
+chmod 600 ~/.config/stenel/hotwords.txt
+```
+
+```text
+# 一行一个，或逗号/分号分隔；# 开头为注释；去重保序，上限 200 词 / 1500 字符
+Emacs, stenel, straight.el
+Kubernetes, DeepSeek, MLX, Qwen, Core Audio
+```
+
+- 位置遵循 `$XDG_CONFIG_HOME`（默认 `~/.config/stenel/hotwords.txt`），可用 `STENEL_HOTWORDS_PATH` 或 `M-x customize-variable RET stenel-hotwords-file` 覆盖；
+- 临时补充几个词：`(setq stenel-hotwords '("Emacs" "stenel" "Kubernetes"))`（与文件内容合并）；
+- 只把**路径**和词条发给 Helper，**不读取也不打印**任何凭据。
 
 ## v0.2.0 关键改进
 
@@ -64,6 +120,7 @@
                stenel-prev-hunk
                stenel-install
                stenel-build-from-source
+               stenel-install-mlx
                stenel-doctor)))
 ```
 
@@ -88,6 +145,14 @@ M-x stenel-install
 
 会下载并校验 Release 里的 `StenelHelper.app`（含 SHA-256 校验）、准备 ONNX 模型，然后自动 `codesign`。
 
+可选：想用完全本地的 Apple Silicon Metal GPU 高精识别，再补一次
+
+```
+M-x stenel-install-mlx
+```
+
+（`C-u` 前缀或传参可指定其他 `mlx-community` 模型；不装也能用，`stenel-asr-backend` 默认 `auto` 会自动回退云端/本地 Paraformer。）
+
 **方式 B：命令行**
 
 ```bash
@@ -96,6 +161,10 @@ M-x stenel-install
 
 # 只装/校验模型（Helper 已就绪、或只想预热模型缓存）
 ./scripts/install.sh --models-only
+
+# 可选：本地 Apple Silicon Metal GPU ASR（独立 uv 环境 + Qwen3-ASR-1.7B-8bit）
+./scripts/install.sh --mlx
+./scripts/install.sh --mlx-verify-only
 
 # Release 还没发布时：回退到本地源码构建
 ./scripts/install.sh --source-fallback
@@ -163,7 +232,7 @@ export STENEL_CODESIGN_ID="$(security find-identity -v -p codesigning | awk '/St
 
 ## 命令一览
 
-全部 14 个交互命令，均为普通 `M-x` 命令，无键位、无前缀。
+全部 15 个交互命令，均为普通 `M-x` 命令，无键位、无前缀。
 
 ### 采集控制（5）
 
@@ -186,19 +255,26 @@ export STENEL_CODESIGN_ID="$(security find-identity -v -p codesigning | awk '/St
 | `stenel-next-hunk` | 跳到下一个 hunk |
 | `stenel-prev-hunk` | 跳到上一个 hunk |
 
-### 安装与自检（3）
+### 安装与自检（4）
 
 | 命令 | 作用 |
 | --- | --- |
 | `stenel-install` | 安装/升级 Helper 与模型（下载 + SHA-256 校验 + 签名） |
 | `stenel-build-from-source` | 从本仓库源码构建并安装 Helper |
-| `stenel-doctor` | 体检：Helper 版本、签名、`otool -L` 依赖、`.noindex` 索引状态、模型 SHA-256、IPC socket 健康度 |
+| `stenel-install-mlx` | 可选：安装本机 MLX `Qwen3-ASR-1.7B` 运行时（独立 `uv` 环境，异步不阻塞） |
+| `stenel-doctor` | 体检：Helper 版本、签名、`otool -L` 依赖、`.noindex` 索引状态、模型 SHA-256、本地 MLX 运行时与 `hotwords.txt`、IPC socket 健康度 |
 
 ## 可配置变量
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `stenel-asr-model` | `"qwen-audio-3.0-asr-flash"` | 云端 ASR 精修模型 ID |
+| `stenel-asr-backend` | `auto` | ASR 后端：`auto`（本机 MLX 优先，回退云端/本地）、`mlx`（强制本机 Metal GPU）、`cloud`（云端网关） |
+| `stenel-mlx-asr-model` | `"mlx-community/Qwen3-ASR-1.7B-8bit"` | 本机 MLX 模型仓库或本地路径（可换 4-bit / 0.6B） |
+| `stenel-mic-asr-language` | `"zh"` | 麦克风模式语种：`"zh"` 普通话优先；`nil` 自动；也可填 `"en"` / `"yue"` |
+| `stenel-audio-asr-language` | `nil` | 系统音频模式语种：默认自动判定 |
+| `stenel-hotwords-file` | `nil` | 统一热词表路径；`nil` = `~/.config/stenel/hotwords.txt` |
+| `stenel-hotwords` | `nil` | 额外英文专名列表（与文件内容合并，如 `'("Emacs" "stenel")`） |
 | `stenel-mic-correction-model` | `nil` | 麦克风模式第二段 LLM 纠错模型；`nil` = 只做云端 ASR 精修 |
 | `stenel-audio-correction-model` | `"deepseek-v4.1-flash-1017"` | 系统音频模式的 LLM 纠错模型 |
 | `stenel-default-mode` | `mic` | `stenel-toggle` 在从未跑过会话时启动的模式（`mic` / `audio`） |
@@ -207,6 +283,8 @@ export STENEL_CODESIGN_ID="$(security find-identity -v -p codesigning | awk '/St
 | `stenel-credentials-file` | `nil` | 凭据文件路径；`nil` = `~/.config/stenel/credentials.env`，缺失时按回退链查找 |
 
 Helper 侧的少量环境变量（一般无需设置）：`STENEL_MODELS_DIR`、`STENEL_CREDENTIALS_PATH`、`STENEL_IDLE_EXIT_SECS`（默认 `60`）、`STENEL_IPC_SOCKET_DIR`、`STENEL_GTCRN_MODEL_PATH`、`STENEL_SMART_TURN_MODEL_PATH`。
+
+本地 MLX / 热词相关（一般用默认值即可）：`STENEL_MLX_VENV_DIR`（默认 `${XDG_DATA_HOME:-~/.local/share}/stenel/mlx-venv`）、`STENEL_MLX_PYTHON`、`STENEL_MLX_SCRIPT`、`STENEL_HOTWORDS_PATH`（默认 `${XDG_CONFIG_HOME:-~/.config}/stenel/hotwords.txt`）。MLX 回环接口的 Bearer Token 由 Helper 在每次拉起子进程时随机生成，只经环境变量传入，**绝不出现命令行参数、也不会进日志或 Emacs Lisp**。
 
 `STENEL_SMART_TURN_MODEL_PATH` 可显式指定 Smart Turn v3.2 语义判停模型（默认在模型目录下按哈希查找 `smart-turn-v3.2-cpu.onnx`）；找不到时 Helper 自动退化为固定 hangover 句末检测，录音不中断。该模型已纳入 `scripts/install.sh` 的下载/校验清单（6/6 必装模型之一），并被 `M-x stenel-doctor` 逐一校验 SHA-256。
 
@@ -226,6 +304,7 @@ Helper 侧的少量环境变量（一般无需设置）：`STENEL_MODELS_DIR`、
 - **一个 Helper，两种采集**：`stenel-mic` 走物理麦克风 HAL + 私有 Tap 聚合设备做回声参考；`stenel-audio`/`stenel-app` 走 **Tap-Only** 路径，代码里**没有任何 AVFoundation/麦克风调用**，物理上没有偷录麦克风的可能。
 - **0 ms 停止**：`stenel-stop` 只发一条 IPC 命令，Helper 立刻同步销毁所有 Core Audio IOProc、移除属性监听、拆掉 Tap/聚合设备并释放 App Nap 断言，硬件路径不留残余。
 - **60 s 空闲自退**：无会话时 Helper 自行有序退出（`STENEL_IDLE_EXIT_SECS` 可调），退出后 0 后台进程 / 0 MB RSS。
+- **MLX 旁挂进程（可选）零残留**：MLX 运行时是 Helper 的子进程，Helper 经 `stdin` 管道持有租约——正常退出、60 s 空闲退出或被 `kill -9` 时管道 EOF，子进程 **< 50 ms** 内 `os._exit(0)` 释放全部 GPU/CPU 内存，不会留下僵尸进程。
 - **UDS EOF 断连清理**：Emacs 崩溃或被 `kill -9` 时 socket 直接 EOF，Helper 检测到即完成同样的有序收尾，不会有孤儿进程或残留聚合设备。
 - **私有优先**：识别与纠错只发往你配置的网关；没有 Key 就完全本地跑 Paraformer INT8，模型文件带 SHA-256 校验后才落地。
 - **权限归属清晰**：TCC 弹窗归属 `Stenel Helper`（不是 Emacs），升级/重签不会把授权记到别的 App 上。
@@ -238,7 +317,7 @@ Helper 侧的少量环境变量（一般无需设置）：`STENEL_MODELS_DIR`、
    M-x stenel-doctor
    ```
 
-   会输出 Helper 版本、代码签名与 `otool -L` 依赖、`.noindex` 索引状态、模型 SHA-256 校验结果、IPC socket 是否健康。
+   会输出 Helper 版本、代码签名与 `otool -L` 依赖、`.noindex` 索引状态、模型 SHA-256 校验结果、本地 MLX 运行时（venv / sidecar 脚本）与 `hotwords.txt` 状态、IPC socket 是否健康。
 
 2. **看日志**
 
@@ -275,6 +354,12 @@ Helper 侧的少量环境变量（一般无需设置）：`STENEL_MODELS_DIR`、
    ./scripts/install.sh
    ```
 
+7. **本机 MLX 装了但没用上**
+
+   - `M-x stenel-doctor` 的 `[2] Models, Local MLX Runtime & Hotwords` 段会显示 `MLX runtime venv`（`<venv>/bin/python`）与 `MLX sidecar script` 是否存在；缺了就再跑一次 `M-x stenel-install-mlx`。
+   - 确认 `stenel-asr-backend` 不是 `cloud`；用本机后端时 mode line 会出现 `[MIC·MLX]` / `[AUDIO·MLX]`。
+   - 若本机后端起不来，Helper 只发一条非致命 `mlx_unavailable` 并自动回退云端（有 Key）或纯本地 Paraformer，录音不会中断。
+
 ## 参与贡献
 
 克隆后启用隐私与清洁仓库门禁（一次即可）：
@@ -295,6 +380,6 @@ ln -sf ../../scripts/pre-push .git/hooks/pre-push
 
 ```bash
 bash -n scripts/*.sh scripts/pre-push
-python3 -m py_compile bundle/make-icon.py
+python3 -m py_compile bundle/make-icon.py scripts/stenel-mlx-asr.py
 cargo test
 ```

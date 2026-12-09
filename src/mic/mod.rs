@@ -1578,6 +1578,13 @@ pub struct MicStartParams {
     pub internal_tx: mpsc::UnboundedSender<MicInternalNotice>,
     pub tcc_mic: TccMicState,
     pub tcc_tap: TccTapState,
+    /// Optional ASR language hint (`"zh"` Mandarin-first, `None` = gateway auto-LID).
+    pub asr_language: Option<String>,
+    /// Unified hotword glossary (file + inline) shared by ASR bias and the LLM corrector.
+    pub hotwords: Vec<String>,
+    /// Resolved ASR backend label reported in `status.asr_backend` (`"mlx"` / `"cloud"` /
+    /// `"local_only"`); downgraded to `"local_only"` automatically when offline.
+    pub asr_backend_label: String,
 }
 
 /// Active running mic session owned by `CoreEngine`.
@@ -1587,6 +1594,9 @@ pub struct MicRunningSession {
     pub is_hybrid_mode: bool,
     pub offline_local_only: bool,
     pub corrector_state: CorrectorState,
+    /// `"mlx"` / `"cloud"` / `"local_only"` — echoed in every subsequent `Status` event so the
+    /// Emacs mode line can render `[MIC·MLX]` immediately.
+    pub asr_backend_label: String,
     session_cancel: CancellationToken,
     stage1_cancel: CancellationToken,
     corr_cancel: CancellationToken,
@@ -1611,6 +1621,7 @@ pub struct MicDrainingSession {
     pub is_hybrid_mode: bool,
     pub offline_local_only: bool,
     pub corrector_state: CorrectorState,
+    pub asr_backend_label: String,
     pub session_cancel: CancellationToken,
     pub context_ring: Arc<Mutex<ContextRingBuffer>>,
     pub emit_stopped_on_done: bool,
@@ -1649,6 +1660,7 @@ impl MicRunningSession {
         let is_hybrid_mode = self.is_hybrid_mode;
         let offline_local_only = self.offline_local_only;
         let corrector_state = self.corrector_state;
+        let asr_backend_label = self.asr_backend_label.clone();
         let session_cancel = self.session_cancel.clone();
         let context_ring = Arc::clone(&self.context_ring);
         let drain_handle = tokio::spawn(run_graceful_drain(self, stage1_timeout, stage2_timeout));
@@ -1659,6 +1671,7 @@ impl MicRunningSession {
             is_hybrid_mode,
             offline_local_only,
             corrector_state,
+            asr_backend_label,
             session_cancel,
             context_ring,
             emit_stopped_on_done,
@@ -1704,9 +1717,21 @@ pub async fn start_mic_session(
         internal_tx,
         tcc_mic,
         tcc_tap,
+        asr_language,
+        hotwords,
+        asr_backend_label,
     } = params;
 
     let offline_local_only = credentials.is_offline_local_only();
+    // Offline degradation always reports `local_only`, whatever the resolved upstream backend was.
+    let asr_backend_label = if offline_local_only {
+        crate::ipc::ASR_BACKEND_LOCAL_ONLY.to_owned()
+    } else {
+        asr_backend_label
+    };
+    let asr_language = asr_language
+        .map(|code| code.trim().to_owned())
+        .filter(|code| !code.is_empty());
     let mut local_unavailable_msg: Option<String> = None;
     let mut use_hybrid = false;
 
@@ -1739,15 +1764,18 @@ pub async fn start_mic_session(
             })
             .await;
         let _ = outbound_tx
-            .send(ServerEvent::mic_status(
-                session_id,
-                SessionState::Stopped,
-                false,
-                tcc_mic,
-                tcc_tap,
-                CorrectorState::Disabled,
-                true,
-            ))
+            .send(
+                ServerEvent::mic_status(
+                    session_id,
+                    SessionState::Stopped,
+                    false,
+                    tcc_mic,
+                    tcc_tap,
+                    CorrectorState::Disabled,
+                    true,
+                )
+                .with_asr_backend(Some(asr_backend_label.clone())),
+            )
             .await;
         return Err(MicStartFailure { consumers });
     }
@@ -1783,6 +1811,8 @@ pub async fn start_mic_session(
                     base_url: credentials.asr_base_url.clone(),
                     api_key: api_key.clone(),
                     model: asr_model.clone(),
+                    language: asr_language.clone(),
+                    hotwords: hotwords.clone(),
                 },
                 Arc::clone(&asr_cooldown_until_ms),
                 Arc::clone(&max_utterance_ms),
@@ -1807,6 +1837,8 @@ pub async fn start_mic_session(
                 base_url: credentials.asr_base_url.clone(),
                 api_key,
                 model: asr_model.clone(),
+                language: asr_language.clone(),
+                hotwords: hotwords.clone(),
             },
             Arc::clone(&asr_cooldown_until_ms),
         ) {
@@ -1821,15 +1853,18 @@ pub async fn start_mic_session(
                     })
                     .await;
                 let _ = outbound_tx
-                    .send(ServerEvent::mic_status(
-                        session_id,
-                        SessionState::Stopped,
-                        false,
-                        tcc_mic,
-                        tcc_tap,
-                        CorrectorState::Disabled,
-                        offline_local_only,
-                    ))
+                    .send(
+                        ServerEvent::mic_status(
+                            session_id,
+                            SessionState::Stopped,
+                            false,
+                            tcc_mic,
+                            tcc_tap,
+                            CorrectorState::Disabled,
+                            offline_local_only,
+                        )
+                        .with_asr_backend(Some(asr_backend_label.clone())),
+                    )
                     .await;
                 return Err(MicStartFailure { consumers });
             }
@@ -1850,6 +1885,7 @@ pub async fn start_mic_session(
                     api_base: credentials.correction_api_base.clone(),
                     api_key: corr_key,
                     model,
+                    hotwords: hotwords.clone(),
                 },
                 Arc::clone(&context_ring),
                 Arc::clone(&corrector_cooldown_until_ms),
@@ -2050,6 +2086,8 @@ pub async fn start_mic_session(
                             base_url: credentials.asr_base_url.clone(),
                             api_key: api_key.clone(),
                             model: asr_model.clone(),
+                            language: asr_language.clone(),
+                            hotwords: hotwords.clone(),
                         },
                         Arc::clone(&asr_cooldown_until_ms),
                     ) {
@@ -2114,15 +2152,18 @@ pub async fn start_mic_session(
                         })
                         .await;
                     let _ = outbound_tx
-                        .send(ServerEvent::mic_status(
-                            session_id,
-                            SessionState::Stopped,
-                            false,
-                            tcc_mic,
-                            tcc_tap,
-                            CorrectorState::Disabled,
-                            true,
-                        ))
+                        .send(
+                            ServerEvent::mic_status(
+                                session_id,
+                                SessionState::Stopped,
+                                false,
+                                tcc_mic,
+                                tcc_tap,
+                                CorrectorState::Disabled,
+                                true,
+                            )
+                            .with_asr_backend(Some(asr_backend_label.clone())),
+                        )
                         .await;
                     return Err(MicStartFailure {
                         consumers: reclaimed,
@@ -2464,15 +2505,18 @@ pub async fn start_mic_session(
 
     // Publish Status(Recording) before enabling ingress.
     let _ = outbound_tx
-        .send(ServerEvent::mic_status(
-            session_id.clone(),
-            SessionState::Recording,
-            true,
-            tcc_mic,
-            TccTapState::Active,
-            corrector_state,
-            offline_local_only,
-        ))
+        .send(
+            ServerEvent::mic_status(
+                session_id.clone(),
+                SessionState::Recording,
+                true,
+                tcc_mic,
+                TccTapState::Active,
+                corrector_state,
+                offline_local_only,
+            )
+            .with_asr_backend(Some(asr_backend_label.clone())),
+        )
         .await;
 
     if let Some(msg) = local_unavailable_msg {
@@ -2524,6 +2568,7 @@ pub async fn start_mic_session(
         is_hybrid_mode: use_hybrid,
         offline_local_only,
         corrector_state,
+        asr_backend_label,
         session_cancel,
         stage1_cancel,
         corr_cancel,

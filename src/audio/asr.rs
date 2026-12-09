@@ -88,8 +88,9 @@ pub const WARMUP_TIMEOUT: Duration = Duration::from_secs(3);
 /// 32 ms frame size at 16 kHz used for midpoint lowest-energy valley splitting on HTTP 413.
 const VALLEY_FRAME_SAMPLES: usize = 512;
 
-/// Maximum Unicode scalar values retained in optional system context bias.
-pub const MAX_CONTEXT_BIAS_CHARS: usize = 300;
+/// Maximum Unicode scalar values retained in the composed ASR `system` bias message
+/// (static hotword glossary + the most recent finalized history).
+pub const MAX_CONTEXT_BIAS_CHARS: usize = 2_400;
 
 /// Standardized ASR error code constants.
 pub const ERR_ASR_AUTH_FAILED: &str = "asr_auth_failed";
@@ -107,11 +108,42 @@ pub enum AsrInitError {
 }
 
 /// Configuration for a cloud ASR session (redacts `api_key` in `Debug` output).
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct AsrSessionConfig {
     pub base_url: String,
     pub api_key: String,
     pub model: String,
+    /// Optional language hint forwarded to DashScope `parameters.asr_options.language`
+    /// (`"zh"` / `"en"` / `"yue"`); `None` omits the key entirely (gateway auto-LID).
+    pub language: Option<String>,
+    /// Static hotword glossary always anchored at the top of the `system` bias message, so even
+    /// the very first utterance of a session gets English proper nouns right.
+    pub hotwords: Vec<String>,
+}
+
+impl AsrSessionConfig {
+    /// Build a config with no language hint and an empty glossary (pre-existing behavior).
+    pub fn new(
+        base_url: impl Into<String>,
+        api_key: impl Into<String>,
+        model: impl Into<String>,
+    ) -> Self {
+        Self {
+            base_url: base_url.into(),
+            api_key: api_key.into(),
+            model: model.into(),
+            language: None,
+            hotwords: Vec::new(),
+        }
+    }
+
+    /// Trimmed, non-empty language hint (`None` when blank / absent).
+    pub fn language_hint(&self) -> Option<&str> {
+        self.language
+            .as_deref()
+            .map(str::trim)
+            .filter(|code| !code.is_empty())
+    }
 }
 
 impl fmt::Debug for AsrSessionConfig {
@@ -120,6 +152,8 @@ impl fmt::Debug for AsrSessionConfig {
             .field("base_url", &self.base_url)
             .field("api_key", &"<redacted>")
             .field("model", &self.model)
+            .field("language", &self.language)
+            .field("hotwords", &self.hotwords.len())
             .finish()
     }
 }
@@ -503,14 +537,38 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     out
 }
 
-fn sanitize_context_bias(raw: &str) -> String {
+fn sanitize_context_bias_limited(raw: &str, max_chars: usize) -> String {
     let trimmed = raw.trim();
     let char_count = trimmed.chars().count();
-    if char_count <= MAX_CONTEXT_BIAS_CHARS {
+    if char_count <= max_chars {
         return trimmed.to_owned();
     }
-    let skip = char_count - MAX_CONTEXT_BIAS_CHARS;
+    let skip = char_count.saturating_sub(max_chars);
     trimmed.chars().skip(skip).collect()
+}
+
+fn sanitize_context_bias(raw: &str) -> String {
+    sanitize_context_bias_limited(raw, MAX_CONTEXT_BIAS_CHARS)
+}
+
+/// Compose the single ASR `system` bias message from the session's static hotword glossary plus the
+/// rolling finalized-history bias.
+///
+/// The static glossary ([`crate::credentials::format_hotwords_prompt`]) is always placed first and
+/// is **never** truncated: the dynamic history is tail-trimmed into whatever character budget is
+/// left, so the very first utterance of a session (empty history) still sends a `role: "system"`
+/// message anchoring English proper nouns such as `Emacs` / `straight.el`.
+pub fn compose_asr_system_prompt(hotwords: &[String], dynamic_bias: &str) -> String {
+    let glossary = crate::credentials::format_hotwords_prompt(hotwords);
+    let dynamic_budget = MAX_CONTEXT_BIAS_CHARS.saturating_sub(
+        glossary.chars().count() + usize::from(!glossary.is_empty()),
+    );
+    let dynamic = sanitize_context_bias_limited(dynamic_bias, dynamic_budget);
+    match (glossary.is_empty(), dynamic.is_empty()) {
+        (true, _) => dynamic,
+        (false, true) => glossary,
+        (false, false) => format!("{glossary}\n{dynamic}"),
+    }
 }
 
 fn format_context_bias(update: &AsrContextUpdate) -> String {
@@ -575,10 +633,13 @@ struct AsrRequestParameters {
     asr_options: AsrOptions,
 }
 
-/// Explicitly omits `language` so DashScope LID handles mixed Mandarin/Cantonese/English.
+/// `parameters.asr_options`. `language` is strictly omitted when unset so DashScope LID keeps
+/// handling mixed Mandarin/Cantonese/English exactly as before (byte-identical legacy payloads).
 #[derive(Serialize)]
 struct AsrOptions {
     enable_itn: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    language: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -882,6 +943,7 @@ async fn post_asr_once(
     endpoint: &str,
     api_key: &str,
     model: &str,
+    language: Option<&str>,
     context_bias: &str,
     pcm: &[i16],
     timeout: Duration,
@@ -917,7 +979,13 @@ async fn post_asr_once(
         parameters: AsrRequestParameters {
             format: "wav",
             sample_rate: "16000",
-            asr_options: AsrOptions { enable_itn: true },
+            asr_options: AsrOptions {
+                enable_itn: true,
+                language: language
+                    .map(str::trim)
+                    .filter(|code| !code.is_empty())
+                    .map(str::to_owned),
+            },
         },
     };
 
@@ -1052,6 +1120,7 @@ async fn post_with_final_retries(
     endpoint: &str,
     api_key: &str,
     model: &str,
+    language: Option<&str>,
     context_bias: &str,
     pcm: &[i16],
     deadline: Instant,
@@ -1085,6 +1154,7 @@ async fn post_with_final_retries(
             endpoint,
             api_key,
             model,
+            language,
             context_bias,
             pcm,
             attempt_timeout,
@@ -1165,6 +1235,7 @@ async fn execute_final_request(
     endpoint: &str,
     api_key: &str,
     model: &str,
+    language: Option<&str>,
     context_bias: &str,
     pcm: &[i16],
     timings: AsrTimings,
@@ -1179,6 +1250,7 @@ async fn execute_final_request(
         endpoint,
         api_key,
         model,
+        language,
         context_bias,
         pcm,
         deadline,
@@ -1210,6 +1282,7 @@ async fn execute_final_request(
                     endpoint,
                     api_key,
                     model,
+                    language,
                     context_bias,
                     left_pcm,
                     deadline,
@@ -1250,6 +1323,7 @@ async fn execute_final_request(
                     endpoint,
                     api_key,
                     model,
+                    language,
                     context_bias,
                     right_pcm,
                     deadline,
@@ -1553,13 +1627,15 @@ impl CloudAsrRefiner {
             };
         }
 
-        let sanitized_bias = sanitize_context_bias(context_bias);
+        // Static glossary first (never truncated), dynamic history tail-trimmed behind it.
+        let system_prompt = compose_asr_system_prompt(&self.config.hotwords, context_bias);
         let (outcome, payload_too_large_msg) = execute_final_request(
             &self.client,
             &self.endpoint,
             &self.config.api_key,
             &self.config.model,
-            &sanitized_bias,
+            self.config.language_hint(),
+            &system_prompt,
             pcm,
             self.timings,
             &self.cooldown_until_ms,
@@ -1981,7 +2057,8 @@ impl ActorState {
         let endpoint = self.endpoint.clone();
         let api_key = self.config.api_key.clone();
         let model = self.config.model.clone();
-        let context_bias = self.context_bias.clone();
+        let language = self.config.language.clone();
+        let context_bias = compose_asr_system_prompt(&self.config.hotwords, &self.context_bias);
         let timeout = self.timings.interim_timeout;
         let tx = self.interim_res_tx.clone();
 
@@ -1991,6 +2068,7 @@ impl ActorState {
                 &endpoint,
                 &api_key,
                 &model,
+                language.as_deref(),
                 &context_bias,
                 &pcm_snapshot,
                 timeout,
@@ -2016,7 +2094,8 @@ impl ActorState {
         let endpoint = self.endpoint.clone();
         let api_key = self.config.api_key.clone();
         let model = self.config.model.clone();
-        let context_bias = self.context_bias.clone();
+        let language = self.config.language.clone();
+        let context_bias = compose_asr_system_prompt(&self.config.hotwords, &self.context_bias);
         let timings = self.timings;
         let cooldown = Arc::clone(&self.cooldown_until_ms);
         let cancel = self.cancel.clone();
@@ -2042,6 +2121,7 @@ impl ActorState {
                         &endpoint,
                         &api_key,
                         &model,
+                        language.as_deref(),
                         &context_bias,
                         &pcm,
                         timings,
@@ -2587,6 +2667,8 @@ mod tests {
             base_url: "https://ai.ctaigw.cn".into(),
             api_key: "sk-super-secret-key-9999".into(),
             model: DEFAULT_CLOUD_ASR_MODEL.into(),
+            language: None,
+            hotwords: Vec::new(),
         };
         let dbg = format!("{cfg:?}");
         assert!(!dbg.contains("sk-super-secret-key-9999"));
@@ -2718,6 +2800,8 @@ mod tests {
                 base_url: base_url.clone(),
                 api_key: "sk-test".into(),
                 model: DEFAULT_CLOUD_ASR_MODEL.into(),
+                language: None,
+                hotwords: Vec::new(),
             },
             Arc::new(AtomicU64::new(INITIAL_HARD_CAP_MS)),
             Arc::new(AtomicBool::new(false)),
@@ -2787,6 +2871,8 @@ mod tests {
                 base_url,
                 api_key: "sk-key-123".into(),
                 model: DEFAULT_CLOUD_ASR_MODEL.into(),
+                language: None,
+                hotwords: Vec::new(),
             },
             Arc::new(AtomicU64::new(0)),
             Arc::new(AtomicU64::new(INITIAL_HARD_CAP_MS)),
@@ -2864,6 +2950,8 @@ mod tests {
                 base_url,
                 api_key: "sk-test".into(),
                 model: DEFAULT_CLOUD_ASR_MODEL.into(),
+                language: None,
+                hotwords: Vec::new(),
             },
             Arc::clone(&hard_cap),
             Arc::new(AtomicBool::new(false)),
@@ -2913,6 +3001,8 @@ mod tests {
                 base_url: base_429,
                 api_key: "sk-test".into(),
                 model: DEFAULT_CLOUD_ASR_MODEL.into(),
+                language: None,
+                hotwords: Vec::new(),
             },
             Arc::new(AtomicU64::new(INITIAL_HARD_CAP_MS)),
             Arc::new(AtomicBool::new(false)),
@@ -2938,6 +3028,8 @@ mod tests {
                 base_url: base_401,
                 api_key: "sk-bad".into(),
                 model: DEFAULT_CLOUD_ASR_MODEL.into(),
+                language: None,
+                hotwords: Vec::new(),
             },
             Arc::new(AtomicU64::new(INITIAL_HARD_CAP_MS)),
             Arc::clone(&paused),
@@ -2995,6 +3087,8 @@ mod tests {
                 base_url,
                 api_key: "sk-test".into(),
                 model: DEFAULT_CLOUD_ASR_MODEL.into(),
+                language: None,
+                hotwords: Vec::new(),
             },
             Arc::new(AtomicU64::new(INITIAL_HARD_CAP_MS)),
             Arc::new(AtomicBool::new(false)),
@@ -3062,7 +3156,9 @@ mod tests {
             base_url,
             api_key: "sk-test".into(),
             model: DEFAULT_CLOUD_ASR_MODEL.into(),
-        })
+            language: None,
+            hotwords: Vec::new(),
+})
         .unwrap();
 
         let (in_tx, in_rx) = mpsc::channel(32);
@@ -3267,6 +3363,8 @@ mod tests {
                 base_url,
                 api_key: "k".into(),
                 model: "m".into(),
+                language: None,
+                hotwords: Vec::new(),
             },
             Arc::new(AtomicU64::new(0)),
             Arc::new(AtomicU64::new(INITIAL_HARD_CAP_MS)),
@@ -3346,6 +3444,8 @@ mod tests {
                     base_url,
                     api_key: "bad".into(),
                     model: "m".into(),
+                    language: None,
+                    hotwords: Vec::new(),
                 },
                 Arc::new(AtomicU64::new(0)),
                 Arc::new(AtomicU64::new(INITIAL_HARD_CAP_MS)),
@@ -3404,6 +3504,8 @@ mod tests {
                 base_url,
                 api_key: "k".into(),
                 model: "m".into(),
+                language: None,
+                hotwords: Vec::new(),
             },
             Arc::new(AtomicU64::new(0)),
             Arc::new(AtomicU64::new(INITIAL_HARD_CAP_MS)),
@@ -3435,6 +3537,153 @@ mod tests {
             CloudRefineResult::Ok { text, .. } if text == "第四句仍然正常"
         ));
         assert_eq!(hits.load(Ordering::SeqCst), 4);
+        stop_srv.cancel();
+    }
+
+    #[test]
+    fn asr_options_serialize_language_only_when_configured() {
+        // `language: Some("zh")` -> `parameters.asr_options.language` present.
+        let lit = serde_json::to_value(AsrOptions {
+            enable_itn: true,
+            language: Some("zh".to_owned()),
+        })
+        .unwrap();
+        assert_eq!(lit["enable_itn"], true);
+        assert_eq!(lit["language"], "zh");
+
+        // `language: None` -> key strictly omitted (byte-identical to the legacy payload).
+        let absent = serde_json::to_value(AsrOptions {
+            enable_itn: true,
+            language: None,
+        })
+        .unwrap();
+        assert!(absent.get("language").is_none(), "language must be omitted: {absent}");
+        assert_eq!(absent, serde_json::json!({ "enable_itn": true }));
+
+        // Blank / whitespace-only hints are normalized away by the config accessor.
+        let blank = AsrSessionConfig {
+            base_url: "http://127.0.0.1:1".into(),
+            api_key: "k".into(),
+            model: "m".into(),
+            language: Some("   ".into()),
+            hotwords: Vec::new(),
+        };
+        assert_eq!(blank.language_hint(), None);
+        assert_eq!(
+            AsrSessionConfig::new("u", "k", "m").language_hint(),
+            None,
+            "construction default must keep gateway auto-LID"
+        );
+        let zh = AsrSessionConfig {
+            language: Some(" zh ".into()),
+            ..AsrSessionConfig::new("u", "k", "m")
+        };
+        assert_eq!(zh.language_hint(), Some("zh"));
+    }
+
+    #[test]
+    fn compose_system_prompt_keeps_glossary_and_trims_history_tail() {
+        let hotwords = [
+            "Emacs".to_owned(),
+            "Kubernetes".to_owned(),
+            "DeepSeek".to_owned(),
+        ];
+        // First utterance of a session: empty history still yields the glossary-only system bias,
+        // so English proper nouns in sentence #1 are already anchored.
+        let first = compose_asr_system_prompt(&hotwords, "");
+        assert_eq!(first, "专有名词：Emacs, Kubernetes, DeepSeek");
+        assert!(compose_asr_system_prompt(&[], "").is_empty());
+        assert_eq!(
+            compose_asr_system_prompt(&[], "上一句历史"),
+            "上一句历史",
+            "no glossary must keep the legacy history-only bias"
+        );
+
+        // A long rolling history is tail-trimmed and can NEVER truncate the static glossary.
+        let long_history: String = (0..4_000).map(|_| "历史句子。").collect();
+        let composed = compose_asr_system_prompt(&hotwords, &long_history);
+        assert!(
+            composed.starts_with("专有名词：Emacs, Kubernetes, DeepSeek\n"),
+            "static glossary must stay at the very top: {}",
+            composed.chars().take(40).collect::<String>()
+        );
+        assert!(
+            composed.chars().count() <= MAX_CONTEXT_BIAS_CHARS,
+            "composed bias exceeded the {} char budget",
+            MAX_CONTEXT_BIAS_CHARS
+        );
+        assert!(
+            composed.ends_with("历史句子。"),
+            "the most recent history tail must be preserved"
+        );
+    }
+
+    /// `language` is forwarded into `parameters.asr_options.language` and the static hotword
+    /// glossary is sent as a `role: "system"` message even on the very first utterance of a
+    /// session (empty rolling history), so English proper nouns in sentence #1 are anchored.
+    #[tokio::test]
+    async fn language_hint_and_first_sentence_hotword_system_message() {
+        let seen = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let seen_bg = Arc::clone(&seen);
+        let (base_url, _conns, stop_srv, _srv) = spawn_mock_asr_server(move |req| {
+            let v: serde_json::Value = serde_json::from_slice(&req.body).expect("json request");
+            seen_bg.lock().unwrap().push(v);
+            MockHttpResponse::json(200, dashscope_ok_json("预览-热词"))
+        })
+        .await;
+
+        let actor = AsrActor::new(
+            AsrSessionConfig {
+                base_url,
+                api_key: "k".into(),
+                model: "m".into(),
+                language: Some("zh".into()),
+                hotwords: vec!["Emacs".to_owned(), "stenel".to_owned()],
+            },
+            Arc::new(AtomicU64::new(0)),
+        )
+        .unwrap();
+
+        let (in_tx, in_rx) = mpsc::channel(32);
+        let (_ctx_tx, ctx_rx) = mpsc::channel(8);
+        let (ev_tx, mut ev_rx) = mpsc::channel(32);
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(actor.run(in_rx, ctx_rx, ev_tx, cancel.clone()));
+
+        in_tx.send(AsrInput::SpeechStart).await.unwrap();
+        in_tx
+            .send(AsrInput::AudioChunk {
+                pcm_s16le: vec![100; 16_000],
+            })
+            .await
+            .unwrap();
+
+        let ev = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(ev, AsrEvent::Interim { .. }), "{ev:?}");
+
+        let bodies = seen.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 1, "expected exactly one interim request");
+        let v = &bodies[0];
+        assert_eq!(
+            v["parameters"]["asr_options"]["language"], "zh",
+            "language hint must be forwarded: {v}"
+        );
+        let messages = v["input"]["messages"].as_array().expect("messages");
+        assert_eq!(messages.len(), 2, "system + user: {v}");
+        assert_eq!(messages[0]["role"], "system");
+        let system = messages[0]["content"][0]["text"]
+            .as_str()
+            .expect("system text");
+        assert!(system.starts_with("专有名词："), "{system}");
+        assert!(system.contains("Emacs"), "{system}");
+        assert!(system.contains("stenel"), "{system}");
+        assert_eq!(messages[1]["role"], "user");
+
+        cancel.cancel();
+        let _ = task.await;
         stop_srv.cancel();
     }
 }

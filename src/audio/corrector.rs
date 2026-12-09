@@ -144,6 +144,19 @@ pub struct CorrectorConfig {
     pub api_base: String,
     pub api_key: String,
     pub model: String,
+    /// Static hotword glossary shared with stage-1 ASR; rendered as a `[GLOSSARY]` block inside
+    /// the user message so the LLM never "re-corrects" an already-correct English proper noun.
+    /// [`VIDEO_SYSTEM_PROMPT`] itself stays byte-identical to protect the DeepSeek prefix-cache
+    /// hit rate.
+    pub hotwords: Vec<String>,
+}
+
+impl CorrectorConfig {
+    /// Attach the unified hotword glossary (builder style, keeps existing literal call sites).
+    pub fn with_hotwords(mut self, hotwords: Vec<String>) -> Self {
+        self.hotwords = hotwords;
+        self
+    }
 }
 
 impl CorrectorConfig {
@@ -162,6 +175,7 @@ impl CorrectorConfig {
             api_base: api_base.into(),
             api_key: api_key.into(),
             model,
+            hotwords: Vec::new(),
         })
     }
 }
@@ -2066,7 +2080,32 @@ pub fn format_batch_user_prompt(
     readonly_context: &[CorrectorContextEntry],
     targets: &[(&str, &str)],
 ) -> String {
+    format_batch_user_prompt_with_glossary(readonly_context, &[], targets)
+}
+
+/// Format the cross-sentence micro-batch user prompt with an optional `[GLOSSARY]` block carrying
+/// the same unified hotword list used by stage-1 ASR.
+///
+/// With an empty glossary the output is byte-identical to the legacy
+/// [`format_batch_user_prompt`] body; the system prompt itself is never touched (prefix cache).
+pub fn format_batch_user_prompt_with_glossary(
+    readonly_context: &[CorrectorContextEntry],
+    hotwords: &[String],
+    targets: &[(&str, &str)],
+) -> String {
     let mut out = String::new();
+    if !hotwords.is_empty() {
+        out.push_str("[GLOSSARY]\n");
+        out.push_str(
+            &hotwords
+                .iter()
+                .map(|word| word.trim())
+                .filter(|word| !word.is_empty())
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        out.push('\n');
+    }
     out.push_str("[CONTEXT]\n");
     if readonly_context.is_empty() {
         out.push_str("(无)\n");
@@ -2097,13 +2136,14 @@ async fn execute_batch_correction_http(
     api_key: &str,
     model: &str,
     batch_label: &str,
+    hotwords: &[String],
     targets: &[(&str, &str)],
     readonly_context: &[CorrectorContextEntry],
     caps: &CorrectorCapabilities,
     timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<String, CorrectorHttpError> {
-    let user_prompt = format_batch_user_prompt(readonly_context, targets);
+    let user_prompt = format_batch_user_prompt_with_glossary(readonly_context, hotwords, targets);
 
     let max_attempts = 1 + CORRECTOR_MAX_TRANSIENT_RETRIES;
     for attempt in 1..=max_attempts {
@@ -2646,6 +2686,7 @@ impl CorrectorActor {
                 let endpoint = self.endpoint.clone();
                 let api_key = self.config.api_key.clone();
                 let model = self.config.model.clone();
+                let hotwords = self.config.hotwords.clone();
                 let caps_clone = Arc::clone(&caps);
                 let timeout = self.timeout;
                 let task_cancel = cancel.clone();
@@ -2663,6 +2704,7 @@ impl CorrectorActor {
                         &api_key,
                         &model,
                         &batch_label,
+                        &hotwords,
                         &target_refs,
                         &ctx_for_task,
                         &caps_clone,
@@ -3672,6 +3714,7 @@ mod tests {
             api_base: base_url,
             api_key: "sk-test".into(),
             model: DEFAULT_CORRECTION_MODEL.into(),
+            hotwords: Vec::new(),
         };
         let (actor, handle) = CorrectorActor::new(
             cfg,
@@ -3772,6 +3815,7 @@ mod tests {
                 api_base: base_401,
                 api_key: "sk-bad".into(),
                 model: DEFAULT_CORRECTION_MODEL.into(),
+                hotwords: Vec::new(),
             },
             Arc::new(AtomicU64::new(0)),
             Arc::clone(&paused),
@@ -3841,6 +3885,7 @@ mod tests {
                 api_base: base_slow,
                 api_key: "sk-test".into(),
                 model: DEFAULT_CORRECTION_MODEL.into(),
+                hotwords: Vec::new(),
             },
             Arc::new(AtomicU64::new(0)),
             Arc::new(AtomicBool::new(false)),
@@ -3902,6 +3947,7 @@ mod tests {
                 api_base: base_slow,
                 api_key: "sk-test".into(),
                 model: DEFAULT_CORRECTION_MODEL.into(),
+                hotwords: Vec::new(),
             },
             Arc::new(AtomicU64::new(0)),
             Arc::new(AtomicBool::new(false)),
@@ -4000,6 +4046,7 @@ mod tests {
                 api_base: base_url,
                 api_key: "sk-test".into(),
                 model: DEFAULT_CORRECTION_MODEL.into(),
+                hotwords: Vec::new(),
             },
             Arc::clone(&shared_ctx),
             Arc::clone(&d4_cooldown),
@@ -4210,6 +4257,7 @@ mod tests {
                 api_base: base_url,
                 api_key: "sk-test".into(),
                 model: DEFAULT_CORRECTION_MODEL.into(),
+                hotwords: Vec::new(),
             },
             Arc::new(Mutex::new(ContextRingBuffer::new())),
             Arc::new(AtomicU64::new(0)),
@@ -4269,5 +4317,61 @@ mod tests {
         task.await.unwrap();
         stop.cancel();
         let _ = srv.await;
+    }
+
+    #[test]
+    fn glossary_block_injection_keeps_system_prompt_and_legacy_format_intact() {
+        let system_prompt_bytes = VIDEO_SYSTEM_PROMPT;
+        let ctx = [
+            CorrectorContextEntry {
+                segment_id: "seg-000001".into(),
+                origin: CorrectorContextOrigin::Corrected,
+                text: "上一句结论".into(),
+            },
+            CorrectorContextEntry {
+                segment_id: "seg-000002".into(),
+                origin: CorrectorContextOrigin::Asr,
+                text: "更早一句".into(),
+            },
+        ];
+        let targets = [("seg-000003", "把 Emacs 里的 stenel 升到最新")];
+
+        // 1. No hotwords -> byte-identical legacy `[CONTEXT]` + `[TARGET]` prompt.
+        let legacy = format_batch_user_prompt(&ctx, &targets);
+        let plain = format_batch_user_prompt_with_glossary(&ctx, &[], &targets);
+        assert_eq!(legacy, plain, "empty glossary must not change a single byte");
+        assert!(!plain.contains("[GLOSSARY]"));
+        assert!(plain.starts_with("[CONTEXT]\n[seg-000001] 上一句结论\n"));
+
+        // 2. With hotwords -> `[GLOSSARY]` block prepended, everything else unchanged.
+        let hotwords = ["Emacs".to_owned(), "Kubernetes".to_owned(), "DeepSeek".to_owned()];
+        let with_glossary = format_batch_user_prompt_with_glossary(&ctx, &hotwords, &targets);
+        assert!(
+            with_glossary.starts_with("[GLOSSARY]\nEmacs, Kubernetes, DeepSeek\n[CONTEXT]\n"),
+            "{with_glossary}"
+        );
+        assert_eq!(
+            with_glossary.matches("[GLOSSARY]").count(),
+            1,
+            "exactly one glossary block: {with_glossary}"
+        );
+        assert!(with_glossary.ends_with("[TARGET]\n[seg-000003] 把 Emacs 里的 stenel 升到最新\n"));
+        assert_eq!(
+            with_glossary.split_once("[CONTEXT]\n").unwrap().1,
+            plain.split_once("[CONTEXT]\n").unwrap().1,
+            "the legacy CONTEXT/TARGET body must stay untouched behind the glossary"
+        );
+
+        // 3. The cached prefix-cache system prompt is byte-constant, and the builder plumbs the list.
+        assert_eq!(VIDEO_SYSTEM_PROMPT, system_prompt_bytes);
+        assert!(!VIDEO_SYSTEM_PROMPT.contains("[GLOSSARY]"));
+        let cfg = CorrectorConfig {
+            api_base: "https://example.invalid".into(),
+            api_key: "k".into(),
+            model: "m".into(),
+            hotwords: Vec::new(),
+        }
+        .with_hotwords(hotwords.to_vec());
+        assert_eq!(cfg.hotwords, hotwords.to_vec());
     }
 }

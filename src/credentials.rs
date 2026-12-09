@@ -4,7 +4,7 @@
 //! Zero hardcoded user home paths: all home-relative defaults are derived strictly from
 //! `std::env::var_os("HOME")` / `XDG_CONFIG_HOME` / `XDG_DATA_HOME`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
@@ -50,6 +50,21 @@ pub const STENEL_SMART_TURN_MODEL_PATH_ENV: &str = "STENEL_SMART_TURN_MODEL_PATH
 pub const STENEL_LOCAL_ASR_MODEL_DIR_ENV: &str = "STENEL_LOCAL_ASR_MODEL_DIR";
 pub const LOCAL_ASR_MODEL_DIR_ENV: &str = "LOCAL_ASR_MODEL_DIR";
 
+/// Canonical unified hotword glossary filename (`<XDG_CONFIG_HOME>/stenel/hotwords.txt`).
+pub const DEFAULT_HOTWORDS_FILENAME: &str = "hotwords.txt";
+
+/// Environment variable overriding the unified hotword glossary path.
+pub const STENEL_HOTWORDS_PATH_ENV: &str = "STENEL_HOTWORDS_PATH";
+
+/// Hard cap on the number of glossary terms forwarded to ASR / LLM prompt bias (200).
+pub const MAX_HOTWORDS_COUNT: usize = 200;
+
+/// Hard cap on the total glossary size in Unicode scalar values, separators included (1,500).
+pub const MAX_HOTWORDS_CHARS: usize = 1_500;
+
+/// Separator characters accepted inside one hotword line (ASCII + full-width CJK variants).
+const HOTWORD_SEPARATORS: [char; 4] = [',', '，', ';', '；'];
+
 /// Return `$HOME` when set and non-empty (never falls back to any hardcoded username).
 pub fn user_home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
@@ -89,6 +104,135 @@ pub fn expand_tilde(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+/// Append `word` to a glossary builder honoring case-insensitive first-wins dedupe plus the
+/// [`MAX_HOTWORDS_COUNT`] / [`MAX_HOTWORDS_CHARS`] caps (separator `", "` = 2 chars).
+fn push_hotword(
+    out: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+    total_chars: &mut usize,
+    word: &str,
+) {
+    let word = word.trim();
+    if word.is_empty() || out.len() >= MAX_HOTWORDS_COUNT {
+        return;
+    }
+    if !seen.insert(word.to_lowercase()) {
+        return;
+    }
+    let added = word.chars().count() + usize::from(!out.is_empty()) * 2;
+    if *total_chars + added > MAX_HOTWORDS_CHARS {
+        return;
+    }
+    *total_chars += added;
+    out.push(word.to_owned());
+}
+
+/// Character budget consumed by an already-built glossary (`"a, b"` separators included).
+fn hotwords_char_budget(words: &[String]) -> usize {
+    words
+        .iter()
+        .enumerate()
+        .map(|(idx, w)| w.chars().count() + usize::from(idx > 0) * 2)
+        .sum()
+}
+
+/// Parse a `hotwords.txt` glossary body.
+///
+/// - blanks and `#` comment lines are ignored (a leading UTF-8 BOM is tolerated);
+/// - one term per line, or several terms separated by `,` / `，` / `;` / `；`;
+/// - terms are trimmed, deduplicated case-insensitively in first-wins order (so `"Emacs"`
+///   wins over a later `"emacs"`), and capped by [`MAX_HOTWORDS_COUNT`] /
+///   [`MAX_HOTWORDS_CHARS`] (separators included).
+pub fn parse_hotwords_text(raw: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut total_chars = 0usize;
+
+    for line in raw.lines() {
+        let line = line.trim().trim_start_matches('\u{feff}');
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        for token in line.split(HOTWORD_SEPARATORS) {
+            push_hotword(&mut out, &mut seen, &mut total_chars, token);
+        }
+    }
+    out
+}
+
+/// Read + parse a glossary file; any I/O error (missing, unreadable, directory) is a silent
+/// empty glossary so a missing `hotwords.txt` can never break a session.
+fn load_hotwords_file(path: &Path) -> Vec<String> {
+    match fs::read_to_string(path) {
+        Ok(raw) => parse_hotwords_text(&raw),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Deterministic hotword resolution core (no global env access, ideal for unit tests).
+///
+/// File precedence: `explicit_path` -> `env_path` -> `primary_path`. Terms from the file are
+/// merged with `inline_extra`, deduplicated case-insensitively (first occurrence wins) and capped
+/// by [`MAX_HOTWORDS_COUNT`] / [`MAX_HOTWORDS_CHARS`].
+pub fn resolve_and_load_hotwords_with(
+    explicit_path: Option<&Path>,
+    inline_extra: &[String],
+    env_path: Option<&str>,
+    primary_path: Option<PathBuf>,
+) -> Vec<String> {
+    let normalize = |path: &Path| {
+        let expanded = expand_tilde(path);
+        (!expanded.as_os_str().is_empty()).then_some(expanded)
+    };
+
+    let file_path = explicit_path
+        .and_then(normalize)
+        .or_else(|| {
+            env_path
+                .map(str::trim)
+                .filter(|raw| !raw.is_empty())
+                .and_then(|raw| normalize(Path::new(raw)))
+        })
+        .or(primary_path);
+
+    let mut out = file_path
+        .as_deref()
+        .map(load_hotwords_file)
+        .unwrap_or_default();
+    let mut seen: HashSet<String> = out.iter().map(|word| word.to_lowercase()).collect();
+    let mut total_chars = hotwords_char_budget(&out);
+    for word in inline_extra {
+        push_hotword(&mut out, &mut seen, &mut total_chars, word);
+    }
+    out
+}
+
+/// Resolve the unified hotword glossary from `explicit_path` /
+/// [`STENEL_HOTWORDS_PATH_ENV`] / [`primary_xdg_hotwords_path`] and merge `inline_extra`.
+pub fn resolve_and_load_hotwords(
+    explicit_path: Option<&Path>,
+    inline_extra: &[String],
+) -> Vec<String> {
+    let env_path = std::env::var(STENEL_HOTWORDS_PATH_ENV)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    resolve_and_load_hotwords_with(
+        explicit_path,
+        inline_extra,
+        env_path.as_deref(),
+        primary_xdg_hotwords_path(),
+    )
+}
+
+/// Format the glossary as the ASR `system` bias line (`专有名词：a, b, ...`), or `""` when empty.
+pub fn format_hotwords_prompt(hotwords: &[String]) -> String {
+    if hotwords.is_empty() {
+        return String::new();
+    }
+    format!("专有名词：{}", hotwords.join(", "))
+}
+
 /// Primary credentials file path (`${XDG_CONFIG_HOME:-$HOME/.config}/stenel/credentials.env`).
 pub fn primary_credentials_path() -> Option<PathBuf> {
     xdg_config_home().map(|d| d.join("stenel").join("credentials.env"))
@@ -102,6 +246,12 @@ pub fn legacy_speech_credentials_path() -> Option<PathBuf> {
 /// Read-only legacy credentials file path (`${XDG_CONFIG_HOME:-$HOME/.config}/emacs-meeting/credentials.env`).
 pub fn legacy_meeting_credentials_path() -> Option<PathBuf> {
     xdg_config_home().map(|d| d.join("emacs-meeting").join("credentials.env"))
+}
+
+/// Primary XDG unified hotword glossary path
+/// (`${XDG_CONFIG_HOME:-$HOME/.config}/stenel/hotwords.txt`).
+pub fn primary_xdg_hotwords_path() -> Option<PathBuf> {
+    xdg_config_home().map(|d| d.join("stenel").join(DEFAULT_HOTWORDS_FILENAME))
 }
 
 /// Primary XDG unified models root (`${XDG_DATA_HOME:-$HOME/.local/share}/stenel/models`).
@@ -682,5 +832,155 @@ mod tests {
         );
         assert_eq!(assets_both.gtcrn, Some(gtcrn_file));
         assert!(assets_both.smart_turn_model.is_none());
+    }
+
+    // ---- Unified hotword glossary (hotwords.txt) ----
+
+    #[test]
+    fn hotwords_parser_skips_comments_handles_separators_and_dedupes_case_insensitively() {
+        let raw = "\u{feff}# 统一英文专词表\n\nEmacs\nemacs\n  stenel  \nKubernetes, DeepSeek；Core Audio;API\n#Tail comment\n,;，\nstraight.el\n";
+        let words = parse_hotwords_text(raw);
+        assert_eq!(
+            words.iter().map(String::as_str).collect::<Vec<_>>(),
+            vec![
+                "Emacs",
+                "stenel",
+                "Kubernetes",
+                "DeepSeek",
+                "Core Audio",
+                "API",
+                "straight.el",
+            ],
+            "first occurrence must win case-insensitively and order must be preserved"
+        );
+    }
+
+    #[test]
+    fn hotwords_parser_truncates_at_count_and_char_caps() {
+        // 200 distinct two-character terms = 800 chars including separators (below the 1,500 cap),
+        // so this exercises the count cap in isolation.
+        let many: String = (0..(MAX_HOTWORDS_COUNT + 50))
+            .map(|idx| {
+                let first = (b'a' + (idx % 26) as u8) as char;
+                let second = (b'a' + ((idx / 26) % 26) as u8) as char;
+                format!("{first}{second}\n")
+            })
+            .collect();
+        let words = parse_hotwords_text(&many);
+        assert_eq!(words.len(), MAX_HOTWORDS_COUNT);
+        assert_eq!(words.first().map(String::as_str), Some("aa"));
+        let expected_last = {
+            let idx = MAX_HOTWORDS_COUNT - 1;
+            let first = (b'a' + (idx % 26) as u8) as char;
+            let second = (b'a' + ((idx / 26) % 26) as u8) as char;
+            format!("{first}{second}")
+        };
+        assert_eq!(words.last(), Some(&expected_last));
+
+        let long = (0..5)
+            .map(|idx| format!("{idx}{}", "x".repeat(599)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let capped = parse_hotwords_text(&long);
+        let total: usize = capped
+            .iter()
+            .enumerate()
+            .map(|(idx, w)| w.chars().count() + usize::from(idx > 0) * 2)
+            .sum();
+        assert!(total <= MAX_HOTWORDS_CHARS, "total chars {total} exceeded cap");
+        assert_eq!(capped.len(), 2, "only two 600-char terms fit into 1,500 chars");
+    }
+
+    #[test]
+    fn hotwords_file_merges_with_inline_extras_and_precedence() {
+        let td = TempDir::new("hotwords");
+        let explicit = td.0.join("explicit-hotwords.txt");
+        let env_path = td.0.join("env-hotwords.txt");
+        let primary = td.0.join("primary-hotwords.txt");
+        fs::write(&explicit, "Emacs\nstenel\n").unwrap();
+        fs::write(&env_path, "Kubernetes\n").unwrap();
+        fs::write(&primary, "Qwen\n").unwrap();
+        let inline = vec![
+            "stenel".to_owned(),
+            "EMACS".to_owned(),
+            "  DeepSeek ".to_owned(),
+            "".to_owned(),
+        ];
+
+        // Explicit path beats the env var and the primary XDG path.
+        let merged = resolve_and_load_hotwords_with(
+            Some(&explicit),
+            &inline,
+            Some(env_path.to_str().unwrap()),
+            Some(primary.clone()),
+        );
+        assert_eq!(
+            merged.iter().map(String::as_str).collect::<Vec<_>>(),
+            vec!["Emacs", "stenel", "DeepSeek"]
+        );
+
+        // No explicit path -> STENEL_HOTWORDS_PATH wins over the primary XDG path.
+        let from_env = resolve_and_load_hotwords_with(
+            None,
+            &[],
+            Some(env_path.to_str().unwrap()),
+            Some(primary.clone()),
+        );
+        assert_eq!(
+            from_env.iter().map(String::as_str).collect::<Vec<_>>(),
+            vec!["Kubernetes"]
+        );
+
+        // Nothing configured -> primary XDG path.
+        let from_primary = resolve_and_load_hotwords_with(None, &[], None, Some(primary));
+        assert_eq!(
+            from_primary.iter().map(String::as_str).collect::<Vec<_>>(),
+            vec!["Qwen"]
+        );
+    }
+
+    #[test]
+    fn hotwords_missing_or_empty_file_is_silently_empty() {
+        let td = TempDir::new("hotwords-missing");
+        let missing = td.0.join("does-not-exist.txt");
+        assert!(resolve_and_load_hotwords_with(Some(&missing), &[], None, None).is_empty());
+
+        let blank = td.0.join("blank-hotwords.txt");
+        fs::write(&blank, "\n\n# only comments\n  \n").unwrap();
+        assert!(resolve_and_load_hotwords_with(Some(&blank), &[], None, None).is_empty());
+
+        // Inline-only glossary still works with no file at all.
+        let inline_only = resolve_and_load_hotwords_with(
+            Some(&missing),
+            &["MLX".to_owned()],
+            None,
+            None,
+        );
+        assert_eq!(
+            inline_only.iter().map(String::as_str).collect::<Vec<_>>(),
+            vec!["MLX"]
+        );
+
+        // Public resolver must never panic on a hostile path (silent empty glossary).
+        assert!(resolve_and_load_hotwords(Some(&missing), &[]).is_empty());
+    }
+
+    #[test]
+    fn hotwords_prompt_formatting() {
+        assert_eq!(format_hotwords_prompt(&[]), "");
+        assert_eq!(
+            format_hotwords_prompt(&["Emacs".to_owned(), "stenel".to_owned()]),
+            "专有名词：Emacs, stenel"
+        );
+    }
+
+    #[test]
+    fn primary_xdg_hotwords_path_ends_with_canonical_relative_suffix() {
+        if primary_xdg_hotwords_path().is_none() {
+            // No `$HOME` / `$XDG_CONFIG_HOME` in this environment: nothing to assert.
+            return;
+        }
+        let path = primary_xdg_hotwords_path().unwrap();
+        assert!(path.ends_with(Path::new("stenel").join(DEFAULT_HOTWORDS_FILENAME)));
     }
 }

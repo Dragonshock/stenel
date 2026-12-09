@@ -4,15 +4,17 @@
 ;; Central coordinator assembling `stenel-ipc', `stenel-buffer',
 ;; and `stenel-install' (strict unidirectional DAG).
 ;; Responsibilities:
-;; - Define the 4 user-facing `defcustom's (under `stenel' group owned by
-;;   `stenel-install'): ASR model, mic correction model, audio correction
+;; - Define the 10 user-facing `defcustom's (under `stenel' group owned by
+;;   `stenel-install'): ASR model, ASR backend (`auto' / `mlx' / `cloud'),
+;;   local MLX model, per-mode ASR language (Mandarin-first `mic'), shared
+;;   hotwords file + inline hotwords, mic correction model, audio correction
 ;;   model, and the default mode used by `stenel-toggle'.
 ;; - Maintain the explicit 7-state single-session mutex state machine:
 ;;     `idle' / `installing' / `connecting' / `picking-app' /
 ;;     `starting' / `recording' / `draining'.
 ;; - Provide unified `global-mode-string' status badges for both `mic'
-;;   and `audio' modes (including `OFFLINE', `ASR-OFF', `FOLDED',
-;;   `NARROWED', `CORR-OFF').
+;;   and `audio' modes (including `MLX', `OFFLINE', `ASR-OFF', `TAP?',
+;;   `FOLDED', `NARROWED', `CORR-OFF').
 ;; - Trigger non-blocking async installation automatically on first `start'
 ;;   when `(stenel-install-ready-p)' is nil, resuming seamlessly once ready.
 ;; - Keep UDS connected in warm `idle' state after `stop_session' completes
@@ -33,6 +35,61 @@
 (defcustom stenel-asr-model "qwen-audio-3.0-asr-flash"
   "Cloud ASR model identifier forwarded to the Helper gateway."
   :type 'string
+  :group 'stenel)
+
+(defcustom stenel-asr-backend 'auto
+  "ASR backend requested from the Helper for both `mic' and `audio' modes.
+`auto' prefers the local MLX Metal GPU runtime when installed and falls back
+to the cloud HTTP gateway (then to pure local Paraformer) transparently;
+`mlx' forces the local Apple Silicon Metal GPU `Qwen3-ASR' sidecar (a
+non-fatal `mlx_unavailable' hint is surfaced when it cannot start);
+`cloud' keeps the original cloud gateway behaviour."
+  :type '(choice (const :tag "Auto (prefer local MLX, fallback cloud)" auto)
+                 (const :tag "Local MLX Metal GPU" mlx)
+                 (const :tag "Cloud HTTP gateway" cloud))
+  :group 'stenel)
+
+(defcustom stenel-mlx-asr-model "mlx-community/Qwen3-ASR-1.7B-8bit"
+  "Local MLX ASR model repo or path used by the managed MLX sidecar.
+Defaults to the near-lossless 8-bit `Qwen3-ASR-1.7B' quantisation; any
+`mlx-community' repo (for example the 4-bit or 0.6B variants) also works."
+  :type 'string
+  :group 'stenel)
+
+(defcustom stenel-mic-asr-language "zh"
+  "ASR language code for `mic' mode, or nil to auto-detect.
+Mandarin-first by default (`\"zh\"'): the local `Qwen3-ASR' runtime anchors on
+Mandarin while still transcribing embedded English proper nouns verbatim.
+Set to nil for auto-detect, or to a code such as `\"en\"' / `\"yue\"'."
+  :type '(choice (const :tag "Mandarin-first (zh)" "zh")
+                 (const :tag "Auto-detect" nil)
+                 (string :tag "Language code"))
+  :group 'stenel)
+
+(defcustom stenel-audio-asr-language nil
+  "ASR language code for `audio' mode, or nil to auto-detect.
+`audio' captures mixed-language video, so auto-detect is the default."
+  :type '(choice (const :tag "Auto-detect" nil)
+                 (const :tag "Mandarin-first (zh)" "zh")
+                 (string :tag "Language code"))
+  :group 'stenel)
+
+(defcustom stenel-hotwords-file nil
+  "Path to the shared hotword list used to bias ASR and LLM correction.
+When nil, the Helper falls back to
+`~/.config/stenel/hotwords.txt' (`$XDG_CONFIG_HOME/stenel/hotwords.txt'
+when set, overridable with `STENEL_HOTWORDS_PATH').  One term per line or
+comma/semicolon separated; `#' comment lines and blank lines are ignored
+by the Helper.  Only the path is forwarded (never any credentials)."
+  :type '(choice (const :tag "Default (~/.config/stenel/hotwords.txt)" nil)
+                 (file :tag "Custom hotwords.txt path"))
+  :group 'stenel)
+
+(defcustom stenel-hotwords nil
+  "Extra English proper nouns injected into ASR and correction prompts.
+Merged on top of `stenel-hotwords-file' by the Helper (deduplicated, capped
+at 200 terms).  Example: `(\"Emacs\" \"stenel\" \"Kubernetes\")'."
+  :type '(repeat string)
   :group 'stenel)
 
 (defcustom stenel-mic-correction-model nil
@@ -112,6 +169,11 @@ One of \"idle\", \"active\", \"waiting_for_target\", or
 (defvar stenel--asr-paused nil
   "Non-nil when Helper reported global cloud ASR pause (`asr_paused').")
 
+(defvar stenel--asr-backend nil
+  "Latest ASR backend reported by the Helper: \"mlx\", \"cloud\" or \"local_only\".
+Nil until the Helper reports `asr_backend', and reset to nil on every session
+boundary (begin/teardown/target-buffer kill).")
+
 (defvar stenel--skip-helper-launch nil
   "Internal test hook: when non-nil, suppress `open -g -a' on IPC connect.")
 
@@ -141,9 +203,13 @@ One of \"idle\", \"active\", \"waiting_for_target\", or
            (let ((base (cond
                         (stenel--offline-local-only "MIC·OFFLINE")
                         (stenel--asr-paused "MIC·ASR-OFF")
+                        ((equal stenel--asr-backend "mlx") "MIC·MLX")
                         ((equal stenel--tcc-tap "silent_zero_suspected") "MIC·TAP?")
                         (t "MIC·AEC"))))
-             (when (and (or stenel--offline-local-only stenel--asr-paused)
+             ;; `TAP?' stacks onto OFFLINE / ASR-OFF / MLX bases (alert priority).
+             (when (and (or stenel--offline-local-only
+                            stenel--asr-paused
+                            (equal stenel--asr-backend "mlx"))
                         (equal stenel--tcc-tap "silent_zero_suspected"))
                (push "TAP?" tags))
              (when (stenel-buffer-anchor-folded-p stenel--session)
@@ -162,6 +228,11 @@ One of \"idle\", \"active\", \"waiting_for_target\", or
          (when (and (not stenel--offline-local-only)
                     stenel--asr-paused)
            (push "ASR-OFF" tags))
+         ;; Local Apple Silicon Metal GPU backend tag (`[AUDIO·MLX]').
+         (when (and (not stenel--offline-local-only)
+                    (not stenel--asr-paused)
+                    (equal stenel--asr-backend "mlx"))
+           (push "MLX" tags))
          (cond
           ((equal stenel--tap-state "silent_zero_suspected")
            (push "SILENT?" tags))
@@ -234,7 +305,8 @@ IDs have the form `st-mic-<timestamp>-<n>' or `st-aud-<timestamp>-<n>'."
           stenel--gtcrn-active nil
           stenel--corrector-state nil
           stenel--offline-local-only nil
-          stenel--asr-paused nil)
+          stenel--asr-paused nil
+          stenel--asr-backend nil)
     (stenel-core--clear-pending-target-marker)
     (when sess
       (stenel-buffer-destroy-session sess))
@@ -246,14 +318,51 @@ IDs have the form `st-mic-<timestamp>-<n>' or `st-aud-<timestamp>-<n>'."
       stenel-mic-correction-model
     stenel-audio-correction-model))
 
+(defun stenel-core--asr-language-for-mode (mode)
+  "Return the configured non-empty ASR language code for MODE, or nil.
+`mic' reads `stenel-mic-asr-language' (Mandarin-first by default) and
+`audio' reads `stenel-audio-asr-language' (auto-detect by default)."
+  (let ((lang (if (eq mode 'mic)
+                  stenel-mic-asr-language
+                stenel-audio-asr-language)))
+    (and (stringp lang)
+         (not (string-empty-p lang))
+         lang)))
+
+(defun stenel-core--build-asr-config (mode)
+  "Build the `:asr' plist of `start_session' for MODE.
+Always forwards `model', `backend' and `mlx_model'; only adds `language',
+`hotwords_path' and `hotwords' when actually configured, so the Helper sees
+exactly the same JSON as before when the new knobs stay at their defaults
+\(fully backward compatible)."
+  (let* ((lang (stenel-core--asr-language-for-mode mode))
+         (hotwords-path
+          (and (stringp stenel-hotwords-file)
+               (not (string-empty-p stenel-hotwords-file))
+               (expand-file-name stenel-hotwords-file)))
+         (hotwords (and (listp stenel-hotwords)
+                        stenel-hotwords
+                        (vconcat stenel-hotwords)))
+         (cfg (list :model stenel-asr-model
+                    :backend (symbol-name (or stenel-asr-backend 'auto))
+                    :mlx_model stenel-mlx-asr-model)))
+    (when lang
+      (setq cfg (append cfg (list :language lang))))
+    (when hotwords-path
+      (setq cfg (append cfg (list :hotwords_path hotwords-path))))
+    (when (and hotwords (> (length hotwords) 0))
+      (setq cfg (append cfg (list :hotwords hotwords))))
+    cfg))
+
 (defun stenel-core--build-start-session-cmd (session-id mode initial-context capture-target)
   "Construct the `start_session' NDJSON command plist for MODE.
-Forwards `models_dir' and `credentials_path' (never secret literals)."
+Forwards the ASR backend/language/hotword knobs, `models_dir' and
+`credentials_path' (never secret literals)."
   (let* ((corr-model (stenel-core--correction-model-for-mode mode))
          (base (list :type "start_session"
                      :session_id session-id
                      :mode (if (eq mode 'mic) "mic" "audio")
-                     :asr (list :model stenel-asr-model)
+                     :asr (stenel-core--build-asr-config mode)
                      :corrector (list :model corr-model)
                      :models_dir (stenel-models-dir-path)
                      :credentials_path (stenel-credentials-file-path))))
@@ -319,7 +428,8 @@ Assumes UDS IPC is connected and `hello' verified."
                           stenel--gtcrn-active nil
                           stenel--corrector-state nil
                           stenel--offline-local-only nil
-                          stenel--asr-paused nil)
+                          stenel--asr-paused nil
+                          stenel--asr-backend nil)
                     (stenel-core--clear-pending-target-marker)
                     (stenel--refresh-mode-line)
                     (message "stenel: 目标 buffer 已关闭，转写会话已自动停止")))))
@@ -335,6 +445,7 @@ Assumes UDS IPC is connected and `hello' verified."
           stenel--gtcrn-active nil
           stenel--offline-local-only nil
           stenel--asr-paused nil
+          stenel--asr-backend nil
           stenel--corrector-state (if corr-model "ready" "disabled"))
     (stenel--ensure-mode-line)
     (stenel--refresh-mode-line)
@@ -493,7 +604,8 @@ Uses the original target buffer and cursor position captured before
         (tap-state (plist-get msg :tap_state))
         (gtcrn (plist-get msg :gtcrn_active))
         (corr-state (plist-get msg :corrector_state))
-        (offline (plist-get msg :offline_local_only)))
+        (offline (plist-get msg :offline_local_only))
+        (asr-backend (plist-get msg :asr_backend)))
     (when (and sess
                (or (null sid)
                    (equal sid (stenel--session-session-id sess))))
@@ -508,6 +620,10 @@ Uses the original target buffer and cursor position captured before
       (when (plist-member msg :offline_local_only)
         (setq stenel--offline-local-only
               (stenel-core--json-true-p offline)))
+      ;; Optional field (absent by default): "mlx" / "cloud" / "local_only".
+      (when (and (stringp asr-backend)
+                 (not (string-empty-p asr-backend)))
+        (setq stenel--asr-backend asr-backend))
       (pcase state-str
         ("starting"
          ;; Monotonic guard: never regress from `recording' or `draining'.
@@ -547,6 +663,10 @@ Uses the original target buffer and cursor position captured before
               stenel--tap-state "silent_zero_suspected"))
        ((equal code "tap_target_exited")
         (setq stenel--tap-state "waiting_for_target"))
+       ((equal code "mlx_unavailable")
+        ;; Non-fatal local MLX probe failure: the Helper already fell back to
+        ;; the cloud gateway or pure local Paraformer.  Never locks ASR off.
+        (setq stenel--asr-backend nil))
        ((string-prefix-p "corrector_" code)
         (setq stenel--corrector-state "degraded")))
       (if fatal

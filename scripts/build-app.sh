@@ -110,7 +110,7 @@ resolve_version() {
             return 0
         fi
     fi
-    printf '%s\n' "0.2.0"
+    printf '%s\n' "0.3.0"
 }
 
 resolve_deploy_target() {
@@ -266,6 +266,17 @@ if [[ -f "${REPO_ROOT}/bundle/AppIcon.icns" ]]; then
     cp "${REPO_ROOT}/bundle/AppIcon.icns" "${RESOURCES_DIR}/AppIcon.icns"
 elif [[ -f "${MAKE_ICON_PY}" ]]; then
     python3 "${MAKE_ICON_PY}" --output "${RESOURCES_DIR}/AppIcon.icns"
+fi
+
+# Bundle the local MLX Qwen3-ASR sidecar (pure Python scout script, no dylib, no new .app).
+# `src/mlx_asr.rs` resolves it as <Helper.app>/Contents/Resources/stenel-mlx-asr.py first.
+MLX_SIDECAR_SCRIPT="${REPO_ROOT}/scripts/stenel-mlx-asr.py"
+if [[ -f "${MLX_SIDECAR_SCRIPT}" ]]; then
+    cp "${MLX_SIDECAR_SCRIPT}" "${RESOURCES_DIR}/stenel-mlx-asr.py"
+    chmod 0755 "${RESOURCES_DIR}/stenel-mlx-asr.py"
+    echo "==> Bundled MLX sidecar: Contents/Resources/stenel-mlx-asr.py"
+else
+    echo "note: ${MLX_SIDECAR_SCRIPT} not found; local MLX ASR stays unavailable in this build."
 fi
 
 echo "==> [3/5] Compiling & linking Swift 6 shell with Rust staticlib & sherpa-onnx..."

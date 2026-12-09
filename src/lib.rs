@@ -11,6 +11,7 @@ pub mod credentials;
 pub mod ipc;
 pub mod local_asr;
 pub mod mic;
+pub mod mlx_asr;
 pub mod silero;
 pub mod smart_turn;
 
@@ -31,11 +32,13 @@ use tokio_util::sync::CancellationToken;
 
 use crate::credentials::{ModelAssetPaths, ResolvedCredentials, resolve_credentials};
 use crate::ipc::{
-    AudioProcessInfo, CaptureTarget, ClientCommand, CorrectorState, DisconnectReason, IpcError,
-    IpcInbound, IpcPaths, IpcServer, PROTOCOL_VERSION, ServerEvent, SessionMode, SessionState,
-    TapState, TccMicState, TccTapState, error_code, parse_audio_processes,
+    ASR_BACKEND_CLOUD, ASR_BACKEND_LOCAL_ONLY, ASR_BACKEND_MLX, AsrBackend, AudioProcessInfo,
+    CaptureTarget, ClientCommand, CorrectorState, DisconnectReason, IpcError, IpcInbound, IpcPaths,
+    IpcServer, PROTOCOL_VERSION, ServerEvent, SessionMode, SessionState, StartAsrConfig, TapState,
+    TccMicState, TccTapState, error_code, parse_audio_processes,
 };
 use crate::local_asr::{LocalAsrConfig, LocalAsrError, LocalAsrManager};
+use crate::mlx_asr::MlxAsrManager;
 use crate::mic::{
     DEFAULT_STAGE1_DRAIN_TIMEOUT as MIC_STAGE1_TIMEOUT,
     DEFAULT_STAGE2_DRAIN_TIMEOUT as MIC_STAGE2_TIMEOUT, MicDrainingSession,
@@ -299,6 +302,9 @@ pub struct CoreEngineConfig {
     pub audio_audio_config: audio::audio::AudioConfig,
     pub audio_vad_config_override: Option<audio::vad::VadConfig>,
     pub local_asr_config: Option<LocalAsrConfig>,
+    /// Optional pre-built local MLX `Qwen3-ASR` sidecar manager (tests inject a `--mock` manager
+    /// here). `None` makes [`CoreEngine::new`] build the default managed one.
+    pub mlx_asr_manager: Option<Arc<MlxAsrManager>>,
     pub stage1_drain_timeout: Duration,
     pub stage2_drain_timeout: Duration,
     pub ipc_lock_retry_timeout: Duration,
@@ -322,6 +328,7 @@ impl CoreEngineConfig {
             audio_audio_config: audio::audio::AudioConfig::default(),
             audio_vad_config_override: None,
             local_asr_config: Some(local_cfg),
+            mlx_asr_manager: None,
             stage1_drain_timeout: MIC_STAGE1_TIMEOUT.max(AUDIO_STAGE1_TIMEOUT),
             stage2_drain_timeout: MIC_STAGE2_TIMEOUT.max(AUDIO_STAGE2_TIMEOUT),
             ipc_lock_retry_timeout: ipc::DEFAULT_LOCK_RETRY_MAX_WAIT,
@@ -350,6 +357,16 @@ enum BridgeNotice {
         fatal: bool,
         message: String,
     },
+}
+
+/// Which ASR backend actually serves a freshly started session.
+struct ResolvedAsrRoute {
+    /// Credentials whose `asr_base_url` / `asr_api_key` point at the resolved backend.
+    credentials: ResolvedCredentials,
+    /// `Some(model)` when the local MLX sidecar reported the model it actually loaded.
+    asr_model_override: Option<String>,
+    /// `"mlx"` / `"cloud"` / `"local_only"` reported in every `status.asr_backend`.
+    backend_label: String,
 }
 
 enum ActiveModeState {
@@ -413,6 +430,8 @@ struct Orchestrator {
     audio_consumers: Option<audio::audio::AudioConsumers>,
     silero_cache: Arc<SileroModelCache>,
     local_asr: Option<Arc<LocalAsrManager>>,
+    /// Managed local MLX `Qwen3-ASR` sidecar (0 orphans: explicitly shut down on every exit path).
+    mlx_asr: Arc<MlxAsrManager>,
     bridge: Arc<dyn StenelControlBridge>,
     outbound_tx: mpsc::Sender<ServerEvent>,
     mic_internal_tx: mpsc::UnboundedSender<MicInternalNotice>,
@@ -500,6 +519,10 @@ impl Orchestrator {
         if let Some(ref mgr) = self.local_asr {
             mgr.force_unload_now();
         }
+
+        // Zero-orphan MLX teardown on every exit path (shutdown cmd, 60 s idle, UDS EOF):
+        // `POST /shutdown` + stdin EOF + reaped child => 0 processes / 0 MB GPU memory.
+        Self::shutdown_mlx_sidecar(Arc::clone(&self.mlx_asr)).await;
 
         log_line(
             self.config.log_path.as_deref(),
@@ -674,15 +697,18 @@ impl Orchestrator {
                 self.mic_consumers = Some(outcome.consumers);
                 self.arm_local_asr_idle_unload();
                 if sess.emit_stopped_on_done {
-                    self.send_event(ServerEvent::mic_status(
-                        outcome.session_id,
-                        SessionState::Stopped,
-                        false,
-                        self.tcc_mic,
-                        self.tcc_tap,
-                        sess.corrector_state,
-                        sess.offline_local_only,
-                    ))
+                    self.send_event(
+                        ServerEvent::mic_status(
+                            outcome.session_id,
+                            SessionState::Stopped,
+                            false,
+                            self.tcc_mic,
+                            self.tcc_tap,
+                            sess.corrector_state,
+                            sess.offline_local_only,
+                        )
+                        .with_asr_backend(Some(sess.asr_backend_label.clone())),
+                    )
                     .await;
                 }
             }
@@ -694,6 +720,113 @@ impl Orchestrator {
             }
         }
         self.arm_idle_deadline();
+    }
+
+    /// Tear the local MLX sidecar down off the async reactor (bounded to 3 s total).
+    async fn shutdown_mlx_sidecar(mgr: Arc<MlxAsrManager>) {
+        let join = tokio::task::spawn_blocking(move || mgr.shutdown());
+        let _ = tokio::time::timeout(Duration::from_secs(3), join).await;
+    }
+
+    /// Resolve the effective ASR route for a fresh `start_session`.
+    ///
+    /// - `Mlx` always tries the local sidecar; `Auto` tries it only when
+    ///   [`MlxAsrManager::is_installed`] (a sub-millisecond filesystem probe); `Cloud` never does.
+    /// - On success the session runs on the loopback MLX endpoint with a local bearer token, so
+    ///   **no cloud key is needed** and `offline_local_only` stays `false` (the LLM corrector is
+    ///   still independently gated on `correction_api_key`, i.e. gracefully disabled).
+    /// - On failure a non-fatal `mlx_unavailable` diagnostic is emitted and the session falls back
+    ///   to the cloud gateway (key present) or the pure local Paraformer pipeline.
+    async fn resolve_asr_route(
+        &mut self,
+        creds: ResolvedCredentials,
+        asr: &StartAsrConfig,
+        session_id: &str,
+    ) -> ResolvedAsrRoute {
+        let cloud_fallback_label = if creds.asr_api_key.is_some() {
+            ASR_BACKEND_CLOUD
+        } else {
+            ASR_BACKEND_LOCAL_ONLY
+        };
+        let fallback_desc = if creds.asr_api_key.is_some() {
+            "云端 ASR 网关"
+        } else {
+            "纯本地 Paraformer 离线模式"
+        };
+
+        let try_mlx = match asr.backend {
+            AsrBackend::Mlx => true,
+            AsrBackend::Auto => self.mlx_asr.is_installed(),
+            AsrBackend::Cloud => false,
+        };
+        if !try_mlx {
+            return ResolvedAsrRoute {
+                credentials: creds,
+                asr_model_override: None,
+                backend_label: cloud_fallback_label.to_owned(),
+            };
+        }
+
+        let requested_model = asr
+            .mlx_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .unwrap_or(mlx_asr::DEFAULT_MLX_ASR_MODEL)
+            .to_owned();
+        let manager = Arc::clone(&self.mlx_asr);
+        let model_for_task = requested_model.clone();
+        // Weights load (or a hot reuse probe) is blocking I/O: never park the reactor thread.
+        let started =
+            tokio::task::spawn_blocking(move || manager.ensure_ready(&model_for_task)).await;
+
+        let failure = match started {
+            Ok(Ok(endpoint)) => {
+                log_line(
+                    self.config.log_path.as_deref(),
+                    &format!(
+                        "ASR backend=mlx session={session_id} pid={} model={} (no cloud key needed)",
+                        endpoint.pid, endpoint.model
+                    ),
+                );
+                return ResolvedAsrRoute {
+                    credentials: ResolvedCredentials {
+                        asr_api_key: Some(endpoint.auth_token),
+                        asr_base_url: endpoint.base_url,
+                        correction_api_key: creds.correction_api_key,
+                        correction_api_base: creds.correction_api_base,
+                        matched_file: creds.matched_file,
+                    },
+                    asr_model_override: Some(endpoint.model),
+                    backend_label: ASR_BACKEND_MLX.to_owned(),
+                };
+            }
+            Ok(Err(err)) => err.to_string(),
+            Err(join_err) => format!("MLX 侧车启动任务异常: {join_err}"),
+        };
+
+        log_line(
+            self.config.log_path.as_deref(),
+            &format!(
+                "ASR backend=mlx unavailable session={session_id} ({failure}); falling back to {cloud_fallback_label}"
+            ),
+        );
+        // Non-fatal: recording must never be blocked by a missing/broken local sidecar.
+        self.send_event(ServerEvent::Error {
+            session_id: Some(session_id.to_owned()),
+            code: error_code::MLX_UNAVAILABLE.to_owned(),
+            fatal: false,
+            message: format!(
+                "本机 MLX Qwen3-ASR 未能启动（{failure}），已回退{fallback_desc}"
+            ),
+        })
+        .await;
+
+        ResolvedAsrRoute {
+            credentials: creds,
+            asr_model_override: None,
+            backend_label: cloud_fallback_label.to_owned(),
+        }
     }
 
     async fn handle_inbound(
@@ -854,6 +987,37 @@ impl Orchestrator {
                         resolve_credentials(cred_p)
                     });
 
+                    // Unified hotword glossary: explicit IPC path -> STENEL_HOTWORDS_PATH ->
+                    // ${XDG_CONFIG_HOME}/stenel/hotwords.txt, merged with inline `asr.hotwords`
+                    // (deduplicated, 200 terms / 1,500 chars caps).
+                    let hotwords = credentials::resolve_and_load_hotwords(
+                        asr.hotwords_path.as_deref().map(Path::new),
+                        &asr.hotwords,
+                    );
+                    // Normalize the language hint: trim, and treat a blank string as `None`
+                    // so the gateway auto-LID behavior is preserved byte-for-byte.
+                    let asr_language = asr
+                        .language
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|code| !code.is_empty())
+                        .map(str::to_owned);
+
+                    let ResolvedAsrRoute {
+                        credentials: creds,
+                        asr_model_override,
+                        backend_label: asr_backend_label,
+                    } = self.resolve_asr_route(creds, &asr, &session_id).await;
+                    let asr_model = asr_model_override.unwrap_or_else(|| asr.model.clone());
+                    log_line(
+                        self.config.log_path.as_deref(),
+                        &format!(
+                            "start_session session={session_id} mode={mode:?} asr_backend={asr_backend_label} language={asr_language:?} hotwords={} offline_local_only={}",
+                            hotwords.len(),
+                            creds.is_offline_local_only()
+                        ),
+                    );
+
                     match mode {
                         SessionMode::Mic => {
                             let Some(consumers) = self.mic_consumers.take() else {
@@ -873,10 +1037,10 @@ impl Orchestrator {
                             let params = MicStartParams {
                                 session_id,
                                 client_id,
-                                asr_model: if asr.model.trim().is_empty() {
+                                asr_model: if asr_model.trim().is_empty() {
                                     "qwen-audio-3.0-asr-flash".to_owned()
                                 } else {
-                                    asr.model
+                                    asr_model
                                 },
                                 corrector_model: corrector.model,
                                 initial_context,
@@ -894,6 +1058,9 @@ impl Orchestrator {
                                 internal_tx: self.mic_internal_tx.clone(),
                                 tcc_mic: self.tcc_mic,
                                 tcc_tap: self.tcc_tap,
+                                asr_language: asr_language.clone(),
+                                hotwords: hotwords.clone(),
+                                asr_backend_label: asr_backend_label.clone(),
                             };
 
                             match start_mic_session(params).await {
@@ -930,7 +1097,7 @@ impl Orchestrator {
                                 session_id,
                                 client_id,
                                 target: target.clone(),
-                                asr_model: asr.model,
+                                asr_model,
                                 correction_model: corrector.model,
                                 credentials: creds,
                                 vad_model_path: vad_path,
@@ -944,6 +1111,9 @@ impl Orchestrator {
                                 consumers,
                                 outbound_tx: self.outbound_tx.clone(),
                                 log_path: self.config.log_path.clone(),
+                                asr_language: asr_language.clone(),
+                                hotwords: hotwords.clone(),
+                                asr_backend_label: asr_backend_label.clone(),
                             };
 
                             match start_audio_session(params).await {
@@ -1048,6 +1218,7 @@ impl Orchestrator {
                     tap_state: None,
                     target_desc: None,
                     gtcrn_active: None,
+                    asr_backend: None,
                 })
                 .await;
             }
@@ -1076,15 +1247,19 @@ impl Orchestrator {
                     let sid = running.session_id.clone();
                     let corr_state = running.corrector_state;
                     let offline = running.offline_local_only;
-                    self.send_event(ServerEvent::mic_status(
-                        sid,
-                        SessionState::Draining,
-                        true,
-                        self.tcc_mic,
-                        self.tcc_tap,
-                        corr_state,
-                        offline,
-                    ))
+                    let backend = running.asr_backend_label.clone();
+                    self.send_event(
+                        ServerEvent::mic_status(
+                            sid,
+                            SessionState::Draining,
+                            true,
+                            self.tcc_mic,
+                            self.tcc_tap,
+                            corr_state,
+                            offline,
+                        )
+                        .with_asr_backend(Some(backend)),
+                    )
                     .await;
                     let draining = running.into_graceful_drain(
                         self.config.stage1_drain_timeout,
@@ -1265,19 +1440,23 @@ impl Orchestrator {
                 let sid = sess.session_id.clone();
                 let corr_state = sess.corrector_state;
                 let offline = sess.offline_local_only;
+                let backend = Some(sess.asr_backend_label.clone());
                 let outcome = sess.abort_immediately().await;
                 self.mic_consumers = Some(outcome.consumers);
                 self.arm_local_asr_idle_unload();
                 if emit_stopped {
-                    self.send_event(ServerEvent::mic_status(
-                        sid,
-                        SessionState::Stopped,
-                        false,
-                        self.tcc_mic,
-                        self.tcc_tap,
-                        corr_state,
-                        offline,
-                    ))
+                    self.send_event(
+                        ServerEvent::mic_status(
+                            sid,
+                            SessionState::Stopped,
+                            false,
+                            self.tcc_mic,
+                            self.tcc_tap,
+                            corr_state,
+                            offline,
+                        )
+                        .with_asr_backend(backend.clone()),
+                    )
                     .await;
                 }
             }
@@ -1285,21 +1464,25 @@ impl Orchestrator {
                 let sid = sess.session_id.clone();
                 let corr_state = sess.corrector_state;
                 let offline = sess.offline_local_only;
+                let backend = Some(sess.asr_backend_label.clone());
                 sess.session_cancel.cancel();
                 if let Ok(outcome) = sess.drain_handle.await {
                     self.mic_consumers = Some(outcome.consumers);
                 }
                 self.arm_local_asr_idle_unload();
                 if emit_stopped {
-                    self.send_event(ServerEvent::mic_status(
-                        sid,
-                        SessionState::Stopped,
-                        false,
-                        self.tcc_mic,
-                        self.tcc_tap,
-                        corr_state,
-                        offline,
-                    ))
+                    self.send_event(
+                        ServerEvent::mic_status(
+                            sid,
+                            SessionState::Stopped,
+                            false,
+                            self.tcc_mic,
+                            self.tcc_tap,
+                            corr_state,
+                            offline,
+                        )
+                        .with_asr_backend(backend.clone()),
+                    )
                     .await;
                 }
             }
@@ -1337,7 +1520,8 @@ impl Orchestrator {
                                 self.tcc_tap,
                                 mapped,
                                 s.offline_local_only,
-                            );
+                            )
+                            .with_asr_backend(Some(s.asr_backend_label.clone()));
                             self.send_event(ev).await;
                         }
                     }
@@ -1352,7 +1536,8 @@ impl Orchestrator {
                                 self.tcc_tap,
                                 mapped,
                                 s.offline_local_only,
-                            );
+                            )
+                            .with_asr_backend(Some(s.asr_backend_label.clone()));
                             self.send_event(ev).await;
                         }
                     }
@@ -1415,7 +1600,8 @@ impl Orchestrator {
                             self.tcc_tap,
                             s.corrector_state,
                             s.offline_local_only,
-                        );
+                        )
+                        .with_asr_backend(Some(s.asr_backend_label.clone()));
                         self.send_event(ev).await;
                     }
                     ActiveModeState::MicDraining(s) if changed => {
@@ -1427,7 +1613,8 @@ impl Orchestrator {
                             self.tcc_tap,
                             s.corrector_state,
                             s.offline_local_only,
-                        );
+                        )
+                        .with_asr_backend(Some(s.asr_backend_label.clone()));
                         self.send_event(ev).await;
                     }
                     ActiveModeState::AudioRunning(s) if !s.draining => {
@@ -1529,6 +1716,7 @@ pub struct CoreEngine {
     audio_consumers: Mutex<Option<audio::audio::AudioConsumers>>,
     silero_cache: Arc<SileroModelCache>,
     local_asr: Option<Arc<LocalAsrManager>>,
+    mlx_asr: Arc<MlxAsrManager>,
     running: Mutex<Option<RunningRuntime>>,
 }
 
@@ -1542,6 +1730,21 @@ impl CoreEngine {
             Some(cfg) => Some(Arc::new(LocalAsrManager::new(cfg)?)),
             None => None,
         };
+        // Reuse the injected (test / advanced) manager or build the default managed one.
+        let mlx_asr = match config.mlx_asr_manager.clone() {
+            Some(mgr) => mgr,
+            None => {
+                let exe = if config.executable_path.is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(&config.executable_path))
+                };
+                Arc::new(MlxAsrManager::new(
+                    exe,
+                    mlx_asr::DEFAULT_MLX_IDLE_EXIT_SECS,
+                ))
+            }
+        };
 
         Ok(Self {
             config,
@@ -1553,6 +1756,7 @@ impl CoreEngine {
             audio_consumers: Mutex::new(Some(v_consumers)),
             silero_cache: Arc::new(SileroModelCache::new()),
             local_asr,
+            mlx_asr,
             running: Mutex::new(None),
         })
     }
@@ -1627,6 +1831,7 @@ impl CoreEngine {
             audio_consumers,
             silero_cache: Arc::clone(&self.silero_cache),
             local_asr: self.local_asr.clone(),
+            mlx_asr: Arc::clone(&self.mlx_asr),
             bridge,
             outbound_tx,
             mic_internal_tx,
@@ -1761,6 +1966,8 @@ impl CoreEngine {
         if let Some(ref mgr) = self.local_asr {
             mgr.shutdown();
         }
+        // Explicit, idempotent sidecar teardown so process exit leaves 0 MLX children behind.
+        self.mlx_asr.shutdown();
     }
 }
 

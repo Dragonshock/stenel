@@ -508,6 +508,13 @@ pub struct AudioStartParams {
     pub consumers: AudioConsumers,
     pub outbound_tx: mpsc::Sender<ServerEvent>,
     pub log_path: Option<PathBuf>,
+    /// Optional ASR language hint (`None` = gateway auto-LID, the audio-mode default).
+    pub asr_language: Option<String>,
+    /// Unified hotword glossary (file + inline) shared by ASR bias and the LLM corrector.
+    pub hotwords: Vec<String>,
+    /// Resolved ASR backend label reported in `status.asr_backend` (`"mlx"` / `"cloud"` /
+    /// `"local_only"`); downgraded to `"local_only"` automatically when offline.
+    pub asr_backend_label: String,
 }
 
 /// Returned if `start_audio_session` fails before launching, always returning `AudioConsumers`.
@@ -534,6 +541,8 @@ pub struct AudioActiveSession {
     pub gtcrn_active: bool,
     pub corrector_state: CorrectorState,
     pub offline_local_only: bool,
+    /// `"mlx"` / `"cloud"` / `"local_only"`, echoed in every `Status` event (`[AUDIO·MLX]`).
+    pub asr_backend_label: String,
     pub draining: bool,
     pub last_local_asr_gen: u64,
     max_utterance_ms: Arc<AtomicU64>,
@@ -567,6 +576,7 @@ impl AudioActiveSession {
             self.corrector_state,
             self.offline_local_only,
         )
+        .with_asr_backend(Some(self.asr_backend_label.clone()))
     }
 
     pub fn corrector_accepting(&self) -> bool {
@@ -1998,7 +2008,8 @@ impl AudioActiveSession {
                 self.gtcrn_active,
                 self.corrector_state,
                 self.offline_local_only,
-            );
+            )
+            .with_asr_backend(Some(self.asr_backend_label.clone()));
             self.send_event(stopped).await;
         }
 
@@ -2057,10 +2068,22 @@ pub async fn start_audio_session(
         mut consumers,
         outbound_tx,
         log_path,
+        asr_language,
+        hotwords,
+        asr_backend_label,
     } = params;
 
     let target_desc = format_target_desc(&target);
     let offline_local_only = credentials.is_offline_local_only();
+    // Offline degradation always reports `local_only`, whatever the resolved upstream backend was.
+    let asr_backend_label = if offline_local_only {
+        crate::ipc::ASR_BACKEND_LOCAL_ONLY.to_owned()
+    } else {
+        asr_backend_label
+    };
+    let asr_language = asr_language
+        .map(|code| code.trim().to_owned())
+        .filter(|code| !code.is_empty());
     let asr_model = if asr_model_raw.trim().is_empty() {
         DEFAULT_CLOUD_ASR_MODEL.to_owned()
     } else {
@@ -2092,6 +2115,7 @@ pub async fn start_audio_session(
             corr_key,
             Some(corr_model),
         )
+        .map(|cfg| cfg.with_hotwords(hotwords.clone()))
     {
         let corr_cooldown = Arc::new(AtomicU64::new(0));
         match CorrectorActor::with_shared_context(
@@ -2154,6 +2178,8 @@ pub async fn start_audio_session(
                     base_url: credentials.asr_base_url.clone(),
                     api_key: asr_key,
                     model: asr_model.clone(),
+                    language: asr_language.clone(),
+                    hotwords: hotwords.clone(),
                 };
                 let cloud_paused = Arc::new(AtomicBool::new(false));
                 match CloudAsrRefiner::new_with_isolated_cooldown(
@@ -2269,15 +2295,18 @@ pub async fn start_audio_session(
                     })
                     .await;
                 let _ = outbound_tx
-                    .send(ServerEvent::audio_status(
-                        session_id,
-                        SessionState::Stopped,
-                        TapState::Idle,
-                        target_desc,
-                        false,
-                        CorrectorState::Disabled,
-                        true,
-                    ))
+                    .send(
+                        ServerEvent::audio_status(
+                            session_id,
+                            SessionState::Stopped,
+                            TapState::Idle,
+                            target_desc,
+                            false,
+                            CorrectorState::Disabled,
+                            true,
+                        )
+                        .with_asr_backend(Some(asr_backend_label.clone())),
+                    )
                     .await;
                 return Err(AudioStartFailure { consumers });
             };
@@ -2286,6 +2315,8 @@ pub async fn start_audio_session(
                 base_url: credentials.asr_base_url.clone(),
                 api_key: asr_key,
                 model: asr_model,
+                language: asr_language.clone(),
+                hotwords: hotwords.clone(),
             };
             let actor = match AsrActor::new_with_isolated_cooldown(asr_cfg) {
                 Ok(a) => a,
@@ -2307,15 +2338,18 @@ pub async fn start_audio_session(
                         })
                         .await;
                     let _ = outbound_tx
-                        .send(ServerEvent::audio_status(
-                            session_id,
-                            SessionState::Stopped,
-                            TapState::Idle,
-                            target_desc,
-                            false,
-                            CorrectorState::Disabled,
-                            offline_local_only,
-                        ))
+                        .send(
+                            ServerEvent::audio_status(
+                                session_id,
+                                SessionState::Stopped,
+                                TapState::Idle,
+                                target_desc,
+                                false,
+                                CorrectorState::Disabled,
+                                offline_local_only,
+                            )
+                            .with_asr_backend(Some(asr_backend_label.clone())),
+                        )
                         .await;
                     return Err(AudioStartFailure { consumers });
                 }
@@ -2435,15 +2469,18 @@ pub async fn start_audio_session(
                 })
                 .await;
             let _ = outbound_tx
-                .send(ServerEvent::audio_status(
-                    session_id,
-                    SessionState::Stopped,
-                    TapState::Idle,
-                    target_desc,
-                    false,
-                    CorrectorState::Disabled,
-                    offline_local_only,
-                ))
+                .send(
+                    ServerEvent::audio_status(
+                        session_id,
+                        SessionState::Stopped,
+                        TapState::Idle,
+                        target_desc,
+                        false,
+                        CorrectorState::Disabled,
+                        offline_local_only,
+                    )
+                    .with_asr_backend(Some(asr_backend_label.clone())),
+                )
                 .await;
             return Err(AudioStartFailure { consumers });
         }
@@ -2466,15 +2503,18 @@ pub async fn start_audio_session(
                 })
                 .await;
             let _ = outbound_tx
-                .send(ServerEvent::audio_status(
-                    session_id,
-                    SessionState::Stopped,
-                    TapState::Idle,
-                    target_desc,
-                    false,
-                    CorrectorState::Disabled,
-                    offline_local_only,
-                ))
+                .send(
+                    ServerEvent::audio_status(
+                        session_id,
+                        SessionState::Stopped,
+                        TapState::Idle,
+                        target_desc,
+                        false,
+                        CorrectorState::Disabled,
+                        offline_local_only,
+                    )
+                    .with_asr_backend(Some(asr_backend_label.clone())),
+                )
                 .await;
             return Err(AudioStartFailure { consumers });
         }
@@ -2517,6 +2557,7 @@ pub async fn start_audio_session(
         gtcrn_active,
         corrector_state,
         offline_local_only,
+        asr_backend_label,
         draining: false,
         last_local_asr_gen,
         max_utterance_ms,

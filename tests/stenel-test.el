@@ -2,7 +2,7 @@
 
 ;;; Commentary:
 ;; Automated ERT verification suite covering:
-;; 1. Strict 6-file unidirectional acyclic DAG, exact 14 autoloaded commands,
+;; 1. Strict 6-file unidirectional acyclic DAG, exact 15 autoloaded commands,
 ;;    zero default keybindings/minor modes/forbidden forms, zero
 ;;    `<home>/<name>' in `.el' and compiled `.elc', zero compile/load-time
 ;;    path baking, and zero startup feature loading.
@@ -19,7 +19,8 @@
 ;;    rejection & runtime skip, paired undo boundaries, `audio' progressive
 ;;    two-step `rev=101->102', `drop=true' watermark deletion, bounded FIFO
 ;;    eviction preserving conflicts, and `mic' `context_snapshot' history.
-;; 6. 7-state mutex coordinator, complete mode-line badge matrix, `stenel-toggle'
+;; 6. 7-state mutex coordinator, complete mode-line badge matrix (incl. the
+;;    local MLX `[MIC·MLX]' / `[AUDIO·MLX]' badges), `stenel-toggle'
 ;;    last-mode memory, graceful drain / force-stop, warm idle UDS reuse,
 ;;    `stenel-app' buffer locking, and `kill-emacs-hook'.
 ;; 7. Real local Python AF_UNIX UDS end-to-end tests over `<dir>/st-v1/s.sock':
@@ -66,13 +67,14 @@
     "stenel-prev-hunk"
     "stenel-install"
     "stenel-build-from-source"
+    "stenel-install-mlx"
     "stenel-doctor"
     "stenel-mic"
     "stenel-audio"
     "stenel-app"
     "stenel-stop"
     "stenel-toggle")
-  "The exact 14 public `;;;###autoload' commands exposed by stenel.")
+  "The exact 15 public `;;;###autoload' commands exposed by stenel.")
 
 (defun stenel-test--reset-all ()
   "Reset all global IPC, coordinator, and install state cleanly between tests."
@@ -88,10 +90,17 @@
         stenel--current-target nil
         stenel--last-mode nil
         stenel--asr-paused nil
+        stenel--asr-backend nil
         stenel-buffer--max-live-segments 32
         stenel-mic-correction-model nil
         stenel-audio-correction-model "deepseek-v4.1-flash-1017"
         stenel-default-mode 'mic
+        stenel-asr-backend 'auto
+        stenel-mlx-asr-model "mlx-community/Qwen3-ASR-1.7B-8bit"
+        stenel-mic-asr-language "zh"
+        stenel-audio-asr-language nil
+        stenel-hotwords-file nil
+        stenel-hotwords nil
         stenel-asr-model "qwen-audio-3.0-asr-flash"))
 
 (defun stenel-test--stenel-requires (src)
@@ -135,7 +144,7 @@
 ;;; 1. Static Hygiene: Strict 6-File Acyclic DAG, 14 Autoloads, Zero Paths
 
 (ert-deftest stenel-test-dag-autoloads-and-hygiene ()
-  "Verify strict 6-file DAG, exact 14 autoloads, zero bindings/forbidden forms."
+  "Verify strict 6-file DAG, exact 15 autoloads, zero bindings/forbidden forms."
   (let* ((srcs (mapcar (lambda (f)
                          (cons f (stenel-test--read-file-string
                                   (expand-file-name f stenel-test--lisp-dir))))
@@ -194,7 +203,7 @@
         ;; Path knobs must never be resolved at compile time.
         (should-not (string-match-p "(defcustom stenel-\\(helper-app\\|models-dir\\|credentials-file\\)[^)]*expand-file-name" src))))
 
-    ;; Extract all ;;;###autoload symbols and assert the exact 14-command set.
+    ;; Extract all ;;;###autoload symbols and assert the exact 15-command set.
     (let ((found-autoloads nil))
       (dolist (pair srcs)
         (let ((src (cdr pair))
@@ -277,15 +286,15 @@
             (should (equal out "loaded=nil"))))
       (delete-directory tmp-dir t))))
 
-(ert-deftest stenel-test-require-provides-all-14-commands ()
-  "Verify `(require 'stenel)' makes all 14 commands `commandp' and `fboundp'."
+(ert-deftest stenel-test-require-provides-all-15-commands ()
+  "Verify `(require 'stenel)' makes all 15 commands `commandp' and `fboundp'."
   (should (featurep 'stenel))
   (should (featurep 'stenel-core))
   (should (featurep 'stenel-merge))
   (should (featurep 'stenel-install))
   (should (featurep 'stenel-ipc))
   (should (featurep 'stenel-buffer))
-  (should (= (length stenel-test--commands) 14))
+  (should (= (length stenel-test--commands) 15))
   (dolist (name stenel-test--commands)
     (let ((sym (intern name)))
       (should (fboundp sym))
@@ -306,6 +315,7 @@
                    stenel-toggle
                    stenel-install
                    stenel-build-from-source
+                   stenel-install-mlx
                    stenel-doctor))
       (should-error (funcall cmd) :type 'user-error))))
 
@@ -372,7 +382,7 @@
             (make-directory (expand-file-name "scripts" repo-dir) t)
             (make-directory (expand-file-name "helper" repo-dir) t)
             (make-directory build-dir t)
-            (with-temp-file (expand-file-name "VERSION" repo-dir) (insert "0.2.0\n"))
+            (with-temp-file (expand-file-name "VERSION" repo-dir) (insert "0.3.0\n"))
             (with-temp-file (expand-file-name "helper/Cargo.toml" repo-dir)
               (insert "[package]\n"))
             (with-temp-file repo-el (insert ";; dummy\n"))
@@ -477,6 +487,135 @@
                          "MISSING (mic VAD will fall back to fixed hangover)" text))))))
       (when (get-buffer stenel-install--buffer-name)
         (kill-buffer stenel-install--buffer-name))
+      (delete-directory tmp t))))
+
+;;; 3b. Local MLX Runtime Paths, Doctor MLX Fields & `stenel-install-mlx'
+
+(ert-deftest stenel-test-mlx-runtime-paths-doctor-and-install-command ()
+  "Verify MLX venv/hotwords path resolution, doctor MLX fields, install-mlx."
+  (let* ((tmp (make-temp-file "st-mlx-" t))
+         (fake-emacs-dir (expand-file-name "emacs.d" tmp))
+         (fake-repo (expand-file-name "repo" tmp))
+         (fake-xdg-cfg (expand-file-name "xdg-cfg" tmp))
+         (fake-xdg-data (expand-file-name "xdg-data" tmp))
+         (fake-venv (expand-file-name "stenel/mlx-venv" fake-xdg-data))
+         (fake-script (expand-file-name "scripts/stenel-mlx-asr.py" fake-repo))
+         (fake-hotwords (expand-file-name "stenel/hotwords.txt" fake-xdg-cfg))
+         (user-emacs-directory (file-name-as-directory fake-emacs-dir))
+         (stenel-helper-app nil)
+         (stenel-models-dir nil)
+         (stenel-credentials-file nil)
+         (stenel-hotwords-file nil)
+         (stenel-hotwords nil)
+         (process-environment
+          (append (list (concat "XDG_CONFIG_HOME=" fake-xdg-cfg)
+                        (concat "XDG_DATA_HOME=" fake-xdg-data)
+                        "STENEL_MLX_VENV_DIR="
+                        "STENEL_HOTWORDS_PATH=")
+                  process-environment)))
+    (unwind-protect
+        (progn
+          ;; Defaults follow XDG: `${XDG_DATA_HOME}/stenel/mlx-venv' and
+          ;; `${XDG_CONFIG_HOME}/stenel/hotwords.txt'.
+          (should (equal (stenel-mlx-venv-dir-path) fake-venv))
+          (should (equal (stenel-hotwords-file-path) fake-hotwords))
+          ;; `STENEL_HOTWORDS_PATH' beats the default location.
+          (let ((process-environment
+                 (cons (concat "STENEL_HOTWORDS_PATH="
+                               (expand-file-name "env-hotwords.txt" tmp))
+                       process-environment)))
+            (should (equal (stenel-hotwords-file-path)
+                           (expand-file-name "env-hotwords.txt" tmp))))
+          ;; The `stenel-hotwords-file' option beats both.
+          (let ((stenel-hotwords-file (expand-file-name "custom-hotwords.txt" tmp)))
+            (should (equal (stenel-hotwords-file-path)
+                           (expand-file-name "custom-hotwords.txt" tmp))))
+          ;; `STENEL_MLX_VENV_DIR' overrides the XDG default.
+          (let ((process-environment
+                 (cons (concat "STENEL_MLX_VENV_DIR="
+                               (expand-file-name "custom-venv" tmp))
+                       process-environment)))
+            (should (equal (stenel-mlx-venv-dir-path)
+                           (expand-file-name "custom-venv" tmp))))
+
+          ;; Populate a fake venv python, sidecar script and hotwords file.
+          (make-directory (expand-file-name "bin" fake-venv) t)
+          (with-temp-file (expand-file-name "bin/python" fake-venv)
+            (insert "# mock python\n"))
+          (make-directory (file-name-directory fake-script) t)
+          (with-temp-file fake-script (insert "# mock MLX sidecar\n"))
+          (with-temp-file (expand-file-name "scripts/install.sh" fake-repo)
+            (insert "#!/bin/bash\n"))
+          (make-directory (file-name-directory fake-hotwords) t)
+          (with-temp-file fake-hotwords
+            (insert "# 专有名词\nEmacs, stenel, straight.el\n"))
+
+          (cl-letf (((symbol-function 'stenel-package-root)
+                     (lambda (&optional _req) fake-repo)))
+            (let* ((info (stenel-doctor--collect-local-summary))
+                   (text (stenel-doctor--format-static-section info)))
+              (should (equal (plist-get info :mlx-venv-dir) fake-venv))
+              (should (plist-get info :mlx-venv-exists))
+              (should (equal (plist-get info :mlx-script) fake-script))
+              (should (plist-get info :mlx-script-exists))
+              (should (equal (plist-get info :hotwords-path) fake-hotwords))
+              (should (plist-get info :hotwords-exists))
+              ;; Report carries the new diagnostic lines, never the terms.
+              (should (string-match-p "MLX runtime" text))
+              (should (string-match-p "MLX sidecar script" text))
+              (should (string-match-p "hotwords file" text))
+              (should (string-match-p (regexp-quote fake-venv) text))
+              (should (string-match-p (regexp-quote fake-hotwords) text))
+              (should-not (string-match-p "straight\\.el" text))
+              (should-not (string-match-p
+                           "MISSING (optional: M-x stenel-install-mlx)" text)))
+
+            ;; Missing python/hotwords downgrades to MISSING hints.
+            (delete-file (expand-file-name "bin/python" fake-venv))
+            (delete-file fake-hotwords)
+            (let* ((info (stenel-doctor--collect-local-summary))
+                   (text (stenel-doctor--format-static-section info)))
+              (should-not (plist-get info :mlx-venv-exists))
+              (should-not (plist-get info :hotwords-exists))
+              (should (string-match-p
+                       "MISSING (optional: M-x stenel-install-mlx)" text))
+              (should (string-match-p
+                       "NOT FOUND (optional shared English proper-noun list)"
+                       text))))
+
+          ;; `stenel-install-mlx' is an autoloaded plain `M-x' command.
+          (should (commandp 'stenel-install-mlx))
+          (should (interactive-form 'stenel-install-mlx))
+          (should (string-match-p
+                   ";;;###autoload\n(defun stenel-install-mlx"
+                   (stenel-test--read-file-string
+                    (expand-file-name "stenel-install.el" stenel-test--lisp-dir))))
+          (let ((system-type 'gnu/linux))
+            (should-error (stenel-install-mlx) :type 'user-error))
+
+          ;; macOS: forwards `--mlx' (and `--mlx-model MODEL') to install.sh.
+          (let ((captured nil))
+            (cl-letf (((symbol-function 'stenel-package-root)
+                       (lambda (&optional _req) fake-repo))
+                      ((symbol-function 'stenel-install--start-bash-process)
+                       (lambda (title root body &optional _on-complete)
+                         (setq captured (list title root body))
+                         'fake-install-proc)))
+              (let ((system-type 'darwin))
+                (stenel-install-mlx)
+                (should (equal (nth 1 captured) fake-repo))
+                (should (string-match-p "--mlx" (nth 2 captured)))
+                (should-not (string-match-p "--mlx-model" (nth 2 captured)))
+                (should (string-match-p
+                         (concat "STENEL_MLX_VENV_DIR=" (regexp-quote fake-venv))
+                         (nth 2 captured)))
+                (setq captured nil)
+                (stenel-install-mlx "mlx-community/Qwen3-ASR-1.7B-4bit")
+                (should (string-match-p
+                         "--mlx-model" (nth 2 captured)))
+                (should (string-match-p
+                         (regexp-quote "mlx-community/Qwen3-ASR-1.7B-4bit")
+                         (nth 2 captured)))))))
       (delete-directory tmp t))))
 
 ;;; 4. Trilingual 3-Way Merge Engine & 6 Plain M-x Commands
@@ -773,6 +912,191 @@
       (should (equal (stenel--mode-line-string)
                      " [AUDIO·FOLDED·NARROWED]")))
     (stenel-test--reset-all)))
+
+(ert-deftest stenel-test-mode-line-mlx-badge-matrix ()
+  "Verify `[MIC·MLX]' / `[MIC·MLX·TAP?]' / `[AUDIO·MLX]' badges and priorities."
+  (let ((stenel--session nil)
+        (stenel--state 'recording)
+        (stenel--active-mode 'mic)
+        (stenel-mic-correction-model "corr")
+        (stenel-audio-correction-model "corr")
+        (stenel--corrector-state "ready")
+        (stenel--tcc-tap "active")
+        (stenel--tap-state "active")
+        (stenel--offline-local-only nil)
+        (stenel--asr-paused nil)
+        (stenel--asr-backend "mlx"))
+    ;; Mic: local Metal GPU backend replaces the AEC badge.
+    (should (equal (stenel--mode-line-string) " [MIC·MLX]"))
+    ;; `TAP?' stacks onto the MLX base exactly like OFFLINE / ASR-OFF.
+    (setq stenel--tcc-tap "silent_zero_suspected")
+    (should (equal (stenel--mode-line-string) " [MIC·MLX·TAP?]"))
+    ;; OFFLINE / ASR-OFF keep priority over MLX.
+    (setq stenel--offline-local-only t)
+    (should (equal (stenel--mode-line-string) " [MIC·OFFLINE·TAP?]"))
+    (setq stenel--offline-local-only nil
+          stenel--asr-paused t)
+    (should (equal (stenel--mode-line-string) " [MIC·ASR-OFF·TAP?]"))
+    ;; Cloud / pure-local backends keep the classic AEC badge.
+    (setq stenel--asr-paused nil
+          stenel--tcc-tap "active"
+          stenel--asr-backend "cloud")
+    (should (equal (stenel--mode-line-string) " [MIC·AEC]"))
+    (setq stenel--asr-backend "local_only")
+    (should (equal (stenel--mode-line-string) " [MIC·AEC]"))
+    (setq stenel--asr-backend nil)
+    (should (equal (stenel--mode-line-string) " [MIC·AEC]"))
+
+    ;; Audio: `[AUDIO·MLX]' composes with the anomaly tags.
+    (setq stenel--active-mode 'audio
+          stenel--asr-backend "mlx")
+    (should (equal (stenel--mode-line-string) " [AUDIO·MLX]"))
+    (setq stenel--tap-state "waiting_for_target")
+    (should (equal (stenel--mode-line-string) " [AUDIO·MLX·WAIT]"))
+    (setq stenel--tap-state "active"
+          stenel--offline-local-only t)
+    (should (equal (stenel--mode-line-string) " [AUDIO·OFFLINE]"))
+    (setq stenel--offline-local-only nil
+          stenel--asr-paused t)
+    (should (equal (stenel--mode-line-string) " [AUDIO·ASR-OFF]"))
+    (setq stenel--asr-paused nil
+          stenel--asr-backend nil)
+    (should (equal (stenel--mode-line-string) " [AUDIO]"))
+  (stenel-test--reset-all)))
+
+(ert-deftest stenel-test-asr-backend-status-nonfatal-mlx-and-session-reset ()
+  "Verify `asr_backend' status ingestion, non-fatal `mlx_unavailable' & resets."
+  (stenel-test--with-writable-buffer " *st-asr-backend*" "笔记\n"
+    (let ((system-type 'darwin)
+          (sent nil)
+          (stenel-mic-correction-model "corr"))
+      (cl-letf (((symbol-function 'stenel-ipc-send)
+                 (lambda (obj) (push obj sent) t))
+                ((symbol-function 'stenel-ipc-set-idle-p) #'ignore))
+        (stenel-core--begin-session (current-buffer) (point) 'mic nil)
+        ;; A new session always starts with an unknown backend.
+        (should-not stenel--asr-backend)
+        (let ((sid stenel--session-id))
+          (stenel-core--handle-event
+           (list :type "status" :session_id sid :state "recording"
+                 :tcc_tap "active" :corrector_state "ready"
+                 :offline_local_only :false))
+          ;; Absent field must not clobber the state.
+          (should-not stenel--asr-backend)
+          (should (equal (stenel--mode-line-string) " [MIC·AEC]"))
+          ;; Helper reports the local MLX backend -> `[MIC·MLX]'.
+          (stenel-core--handle-event
+           (list :type "status" :session_id sid :state "recording"
+                 :asr_backend "mlx"))
+          (should (equal stenel--asr-backend "mlx"))
+          (should (equal (stenel--mode-line-string) " [MIC·MLX]"))
+          ;; An empty string never overwrites a known backend.
+          (stenel-core--handle-event
+           (list :type "status" :session_id sid :state "recording"
+                 :asr_backend ""))
+          (should (equal stenel--asr-backend "mlx"))
+          ;; `mlx_unavailable' is non-fatal: no `ASR-OFF', session keeps running.
+          (stenel-core--handle-event
+           (list :type "error" :session_id sid :code "mlx_unavailable"
+                 :fatal :false :message "local MLX not installed"))
+          (should-not stenel--asr-paused)
+          (should-not stenel--asr-backend)
+          (should (eq stenel--state 'recording))
+          (should (equal (stenel--mode-line-string) " [MIC·AEC]"))
+          ;; Teardown resets the reported backend.
+          (setq stenel--asr-backend "mlx")
+          (stenel-core--teardown-session)
+          (should-not stenel--asr-backend)
+          (should (equal (stenel--mode-line-string) ""))
+          ;; Killing the target buffer resets it too.
+          (stenel-core--begin-session (current-buffer) (point) 'mic nil)
+          (setq stenel--asr-backend "mlx")
+          (kill-buffer (current-buffer))
+          (should-not stenel--asr-backend)
+          (should (eq stenel--state 'idle)))
+      )))
+  (stenel-test--reset-all))
+
+(ert-deftest stenel-test-start-session-asr-backend-language-hotwords ()
+  "Verify `start_session' ASR serialization of backend/language/hotwords."
+  (stenel-test--with-writable-buffer " *st-asr-cfg*" "笔记\n"
+    (let ((system-type 'darwin)
+          (sent nil)
+          (stenel-asr-model "qwen-audio-3.0-asr-flash")
+          (stenel-asr-backend 'auto)
+          (stenel-mlx-asr-model "mlx-community/Qwen3-ASR-1.7B-8bit")
+          (stenel-mic-asr-language "zh")
+          (stenel-audio-asr-language nil)
+          (stenel-hotwords-file nil)
+          (stenel-hotwords nil))
+      (cl-letf (((symbol-function 'stenel-ipc-send)
+                 (lambda (obj) (push obj sent) t))
+                ((symbol-function 'stenel-ipc-set-idle-p) #'ignore))
+        ;; (a) `mic' defaults: auto + 8-bit MLX model + Mandarin-first `zh'.
+        (stenel-core--begin-session (current-buffer) (point) 'mic nil)
+        (let* ((cmd (car sent))
+               (asr (plist-get cmd :asr))
+               (json (json-serialize cmd :null-object nil :false-object :false)))
+          (should (equal (plist-get cmd :type) "start_session"))
+          (should (equal (plist-get cmd :mode) "mic"))
+          (should (equal (plist-get asr :model) "qwen-audio-3.0-asr-flash"))
+          (should (equal (plist-get asr :backend) "auto"))
+          (should (equal (plist-get asr :mlx_model)
+                         "mlx-community/Qwen3-ASR-1.7B-8bit"))
+          (should (equal (plist-get asr :language) "zh"))
+          ;; Optional knobs stay absent when unconfigured (backward compatible).
+          (should-not (plist-member asr :hotwords))
+          (should-not (plist-member asr :hotwords_path))
+          (should (string-match-p "\"backend\":\"auto\"" json))
+          (should (string-match-p "\"language\":\"zh\"" json))
+          (should (string-match-p
+                   "\"mlx_model\":\"mlx-community/Qwen3-ASR-1.7B-8bit\"" json)))
+
+        ;; (b) `audio' default omits `language' entirely (auto-detect).
+        (stenel-core--teardown-session)
+        (setq sent nil)
+        (stenel-core--begin-session (current-buffer) (point) 'audio
+                                    '(:mode "global_exclude_self"))
+        (let ((asr (plist-get (car sent) :asr)))
+          (should (equal (plist-get (car sent) :mode) "audio"))
+          (should-not (plist-member asr :language)))
+
+        ;; (c) Explicit cloud + language + hotwords file + inline terms.
+        (stenel-core--teardown-session)
+        (setq sent nil
+              stenel-asr-backend 'cloud
+              stenel-audio-asr-language "en"
+              stenel-hotwords-file "~/.config/stenel/hotwords.txt"
+              stenel-hotwords '("Emacs" "stenel"))
+        (stenel-core--begin-session (current-buffer) (point) 'audio
+                                    '(:mode "global_exclude_self"))
+        (let* ((cmd (car sent))
+               (asr (plist-get cmd :asr))
+               (json (json-serialize cmd :null-object nil :false-object :false)))
+          (should (equal (plist-get asr :backend) "cloud"))
+          (should (equal (plist-get asr :language) "en"))
+          (should (equal (plist-get asr :hotwords_path)
+                         (expand-file-name "~/.config/stenel/hotwords.txt")))
+          (should (equal (plist-get asr :hotwords) ["Emacs" "stenel"]))
+          (should (string-match-p "\"backend\":\"cloud\"" json))
+          (should (string-match-p
+                   (regexp-quote "\"hotwords\":[\"Emacs\",\"stenel\"]") json))
+          ;; Only the hotword PATH is forwarded; no credentials ever travel.
+          (should (stringp (plist-get cmd :credentials_path))))
+
+        ;; (d) `mlx' backend plus a nil language => no `language' key.
+        (stenel-core--teardown-session)
+        (setq sent nil
+              stenel-asr-backend 'mlx
+              stenel-audio-asr-language nil
+              stenel-hotwords-file nil
+              stenel-hotwords nil)
+        (stenel-core--begin-session (current-buffer) (point) 'audio
+                                    '(:mode "global_exclude_self"))
+        (let ((asr (plist-get (car sent) :asr)))
+          (should (equal (plist-get asr :backend) "mlx"))
+          (should-not (plist-member asr :language))))
+      (stenel-test--reset-all))))
 
 (ert-deftest stenel-test-toggle-last-mode-and-default-mode ()
   "Verify `stenel-toggle' idle default (`mic'), last-mode memory, and stop path."
@@ -1071,7 +1395,7 @@
              "else:\n"
              "    hello = recv_msg()\n"
              "    send_msg({'type': 'hello_ack', 'req_id': hello['req_id'], 'protocol_version': 1,\n"
-             "              'helper_version': '0.2.0', 'executable_path': exe_path,\n"
+             "              'helper_version': '0.3.0', 'executable_path': exe_path,\n"
              "              'pid': os.getpid(), 'state': 'idle', 'active_mode': None})\n"
              "    req = recv_msg()\n"
              "    if req and req.get('type') == 'list_audio_processes':\n"
@@ -1104,7 +1428,7 @@
                               :noquery t)))))
             (stenel-ipc-connect
              fake-app
-             "0.2.0"
+             "0.3.0"
              (lambda () (cl-incf connected-count))
              (lambda (msg) (push msg received-events))
              (lambda (reason) (push reason disconnect-reasons))
@@ -1114,7 +1438,7 @@
             (should (stenel-test--wait-until (lambda () (= connected-count 1)) 5.0))
             (should (= relaunch-count 1))
             (should (null disconnect-reasons))
-            (should (equal stenel-ipc--helper-version "0.2.0"))
+            (should (equal stenel-ipc--helper-version "0.3.0"))
 
             ;; `list_audio_processes' RPC + split multi-byte UTF-8 frame.
             (stenel-ipc-list-audio-processes
@@ -1182,7 +1506,7 @@
              "    conn.sendall((json.dumps(obj, ensure_ascii=False) + '\\n').encode('utf-8'))\n"
              "hello = recv_msg()\n"
              "send_msg({'type': 'hello_ack', 'req_id': hello['req_id'], 'protocol_version': 1,\n"
-             "          'helper_version': '0.2.0', 'executable_path': exe_path,\n"
+             "          'helper_version': '0.3.0', 'executable_path': exe_path,\n"
              "          'pid': os.getpid(), 'state': 'idle', 'active_mode': None})\n"
              "while True:\n"
              "    msg = recv_msg()\n"

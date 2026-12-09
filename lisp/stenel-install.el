@@ -9,9 +9,12 @@
 ;; - Sub-0.1ms `(stenel-install-ready-p)' check (zero subprocesses).
 ;; - `stenel-install-before-replace-hook' for graceful pre-upgrade
 ;;   Helper shutdown without breaking the acyclic DAG.
-;; - Three plain `M-x' commands (`stenel-install',
-;;   `stenel-build-from-source', `stenel-doctor'), all non-blocking
-;;   and gated for macOS (Apple Silicon) at runtime.
+;; - Runtime path helpers for the optional local MLX `uv' venv
+;;   (`stenel-mlx-venv-dir-path') and the shared hotword list
+;;   (`stenel-hotwords-file-path').
+;; - Four plain `M-x' commands (`stenel-install',
+;;   `stenel-build-from-source', `stenel-install-mlx', `stenel-doctor'), all
+;;   non-blocking and gated for macOS (Apple Silicon) at runtime.
 
 ;;; Code:
 
@@ -25,12 +28,12 @@
   :group 'multimedia
   :prefix "stenel-")
 
-(defconst stenel-helper-version "0.2.0"
+(defconst stenel-helper-version "0.3.0"
   "Expected SemVer of `StenelHelper.app' matching repository `VERSION'.")
 
 (defconst stenel-helper-release-sha256
-  "e06e9d66c86145a95cf591f6a4d03f0b5a588f06b7da987c3d01763e19e8d95d"
-  "Expected SHA-256 hex digest of the v0.2.0 arm64 macOS Helper tarball.")
+  "ed4bb8101557b1c6dd504f1071c43707dfc507cd3f9ae49df65bf70e88410fcd"
+  "Expected SHA-256 hex digest of the v0.3.0 arm64 macOS Helper tarball.")
 
 (defcustom stenel-helper-app nil
   "Path to `StenelHelper.app', or nil to use the hidden default directory.
@@ -127,6 +130,47 @@ legacy `emacs-speech' and `emacs-meeting' installations keep working."
        ((file-exists-p speech) speech)
        ((file-exists-p meeting) meeting)
        (t primary)))))
+
+(defun stenel-install--data-root ()
+  "Return the XDG data/home root directory used by the MLX runtime."
+  (let ((xdg (getenv "XDG_DATA_HOME")))
+    (if (and (stringp xdg) (not (string-empty-p xdg)))
+        (expand-file-name xdg)
+      (expand-file-name "~/.local/share"))))
+
+(defun stenel-install--config-root ()
+  "Return the XDG config/home root directory used by `hotwords.txt'."
+  (let ((xdg (getenv "XDG_CONFIG_HOME")))
+    (if (and (stringp xdg) (not (string-empty-p xdg)))
+        (expand-file-name xdg)
+      (expand-file-name "~/.config"))))
+
+(defun stenel-mlx-venv-dir-path ()
+  "Return the runtime-resolved isolated `uv' venv dir for local MLX ASR.
+Honours `STENEL_MLX_VENV_DIR', otherwise
+`${XDG_DATA_HOME:-~/.local/share}/stenel/mlx-venv'."
+  (let ((override (getenv "STENEL_MLX_VENV_DIR")))
+    (if (and (stringp override) (not (string-empty-p override)))
+        (expand-file-name override)
+      (expand-file-name "stenel/mlx-venv" (stenel-install--data-root)))))
+
+(defun stenel-hotwords-file-path ()
+  "Return the runtime-resolved shared hotword list path.
+Resolution order: the `stenel-hotwords-file' user option (when bound and
+non-empty), then `$STENEL_HOTWORDS_PATH', then
+`${XDG_CONFIG_HOME:-~/.config}/stenel/hotwords.txt'.
+The `stenel-hotwords-file' option lives in `stenel-core' (loaded after this
+leaf module), so it is read through `symbol-value' to keep the DAG acyclic."
+  (let ((custom (and (boundp 'stenel-hotwords-file)
+                     (symbol-value 'stenel-hotwords-file)))
+        (env (getenv "STENEL_HOTWORDS_PATH")))
+    (cond
+     ((and (stringp custom) (not (string-empty-p custom)))
+      (expand-file-name custom))
+     ((and (stringp env) (not (string-empty-p env)))
+      (expand-file-name env))
+     (t
+      (expand-file-name "stenel/hotwords.txt" (stenel-install--config-root))))))
 
 (defun stenel-install--locate-el-source (lib-name)
   "Locate `.el' source file for LIB-NAME, piercing `.elc' to straight symlinks."
@@ -412,11 +456,51 @@ runs `fetch-sherpa-onnx.sh' (if needed), `build-app.sh', and
            (stenel-install--start-bash-process
             "源码构建 StenelHelper" root cmd on-complete)))))))
 
+;;; Local MLX (Apple Silicon Metal GPU) Runtime Installer
+
+;;;###autoload
+(defun stenel-install-mlx (&optional model)
+  "Asynchronously install the optional local MLX `Qwen3-ASR' runtime.
+Creates an isolated `uv' virtual environment at
+`(stenel-mlx-venv-dir-path)' and pre-downloads the 8-bit MLX weights by
+running `scripts/install.sh --mlx' in `*stenel-install*' — completely
+non-blocking, reusing the single async install mutex.
+Optional MODEL (a `mlx-community' repo or local path) is forwarded as
+`--mlx-model MODEL'; interactively, pass a `C-u' prefix argument to prompt
+for a custom model repo or local snapshot path.  When nil the script default
+\(`stenel-mlx-asr-model') is used."
+  (interactive
+   (list (when current-prefix-arg
+           (read-string "MLX 模型（mlx-community repo 或本地目录）: "
+                        (and (boundp 'stenel-mlx-asr-model)
+                             (symbol-value 'stenel-mlx-asr-model))))))
+  (stenel-install--assert-darwin)
+  (when (stenel-install-running-p)
+    (user-error "stenel: 已有安装或构建任务正在运行（详见 %s）"
+                stenel-install--buffer-name))
+  (let* ((root (or (stenel-package-root nil)
+                   (user-error "stenel: 无法定位仓库根目录，请检查安装路径")))
+         (install-sh (expand-file-name "scripts/install.sh" root))
+         (venv-dir (stenel-mlx-venv-dir-path))
+         (model-arg (and (stringp model) (not (string-empty-p model)) model)))
+    (unless (file-exists-p install-sh)
+      (user-error "stenel: 未找到 %s" install-sh))
+    (stenel-install--start-bash-process
+     "安装本地 MLX Qwen3-ASR 运行时"
+     root
+     (concat
+      (format "STENEL_MLX_VENV_DIR=%s " (shell-quote-argument venv-dir))
+      (shell-quote-argument install-sh)
+      " --mlx"
+      (if model-arg
+          (format " --mlx-model %s" (shell-quote-argument model-arg))
+        "")))))
+
 ;;; Doctor Diagnostics
 
 (defun stenel-doctor--collect-local-summary ()
   "Collect fast local diagnostic facts (paths, files, permissions) as a plist.
-Never reads secret contents of `credentials.env'."
+Never reads secret contents of `credentials.env' nor any hotword term."
   (let* ((root (stenel-package-root nil))
          (install-dir (stenel-helper-install-dir))
          (app (stenel-helper-app-path))
@@ -437,7 +521,17 @@ Never reads secret contents of `credentials.env'."
          (cred-exists (file-exists-p cred-path))
          (cred-readable (and cred-exists (file-readable-p cred-path)))
          (cred-modes (when cred-exists
-                       (file-modes cred-path))))
+                       (file-modes cred-path)))
+         (mlx-venv-dir (stenel-mlx-venv-dir-path))
+         (mlx-python (expand-file-name "bin/python" mlx-venv-dir))
+         (mlx-script-candidates
+          (delq nil
+                (list (expand-file-name "Contents/Resources/stenel-mlx-asr.py" app)
+                      (and root (expand-file-name "scripts/stenel-mlx-asr.py" root))
+                      (expand-file-name "stenel/stenel-mlx-asr.py"
+                                        (stenel-install--data-root)))))
+         (mlx-script (cl-find-if #'file-exists-p mlx-script-candidates))
+         (hotwords-path (stenel-hotwords-file-path)))
     (list :repo-root root
           :install-dir install-dir
           :helper-app app
@@ -451,6 +545,12 @@ Never reads secret contents of `credentials.env'."
           :smart-turn-exists (file-exists-p smart-turn-path)
           :gtcrn-exists (file-exists-p gtcrn-path)
           :paraformer-exists pf-ok
+          :mlx-venv-dir mlx-venv-dir
+          :mlx-venv-exists (file-exists-p mlx-python)
+          :mlx-script mlx-script
+          :mlx-script-exists (and mlx-script t)
+          :hotwords-path hotwords-path
+          :hotwords-exists (file-exists-p hotwords-path)
           :credentials-path cred-path
           :credentials-exists cred-exists
           :credentials-readable cred-readable
@@ -493,7 +593,7 @@ Never reads secret contents of `credentials.env'."
      (format "  Installed version: %s (%s)\n\n"
              (or inst-ver "<missing>")
              (if ver-ok "MATCH" "MISMATCH"))
-     "[2] Models Directory\n"
+     "[2] Models, Local MLX Runtime & Hotwords\n"
      (format "  Models dir       : %s\n" models-dir)
      (format "  silero_vad_16k   : %s\n"
              (if (plist-get info :vad-exists) "OK" "MISSING"))
@@ -503,8 +603,21 @@ Never reads secret contents of `credentials.env'."
                "MISSING (mic VAD will fall back to fixed hangover)"))
      (format "  gtcrn_simple     : %s\n"
              (if (plist-get info :gtcrn-exists) "OK" "MISSING (audio will degrade to raw PCM VAD)"))
-     (format "  Paraformer INT8  : %s\n\n"
+     (format "  Paraformer INT8  : %s\n"
              (if (plist-get info :paraformer-exists) "OK" "MISSING"))
+     (format "  MLX runtime venv : %s (%s)\n"
+             (plist-get info :mlx-venv-dir)
+             (if (plist-get info :mlx-venv-exists)
+                 "OK"
+               "MISSING (optional: M-x stenel-install-mlx)"))
+     (format "  MLX sidecar script: %s (%s)\n"
+             (or (plist-get info :mlx-script) "<not found>")
+             (if (plist-get info :mlx-script-exists) "OK" "MISSING"))
+     (format "  hotwords file    : %s (%s)\n\n"
+             (plist-get info :hotwords-path)
+             (if (plist-get info :hotwords-exists)
+                 "OK"
+               "NOT FOUND (optional shared English proper-noun list)"))
      "[3] Credentials & Cloud/Offline Mode (values never printed)\n"
      (format "  Credentials path : %s\n" cred-path)
      (format "  File status      : %s%s\n"
@@ -519,7 +632,8 @@ Never reads secret contents of `credentials.env'."
 (defun stenel-doctor ()
   "Run asynchronous environment diagnostics and display `*stenel-doctor*'.
 Checks Helper path/version/codesign/`otool -L', Spotlight `.noindex'
-exclusion, model checksums, credentials path/readability, and UDS socket."
+exclusion, model checksums, optional MLX venv/sidecar script and shared
+`hotwords.txt' presence, credentials path/readability, and UDS socket."
   (interactive)
   (stenel-install--assert-darwin)
   (when (and (processp stenel-install--doctor-proc)

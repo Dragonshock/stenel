@@ -1,6 +1,6 @@
 [package]
 name = "stenel-core"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Unified multi-mode Rust staticlib+rlib core engine for StenelHelper (mic v1 AEC3 + audio v2 Tap-Only/GTCRN, shared Silero VAD, shared Paraformer INT8 local ASR, cloud ASR, LLM corrector, short-path UDS IPC)"
 

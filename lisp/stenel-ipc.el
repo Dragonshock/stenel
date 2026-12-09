@@ -402,7 +402,7 @@ Uses 50 ms polling step capped at 2.0 s."
              proc
              (list :type "hello"
                    :req_id req-id
-                   :client_version (or stenel-ipc--expected-version "0.2.0")))
+                   :client_version (or stenel-ipc--expected-version "0.3.0")))
       (stenel-ipc--cancel-timer-var 'stenel-ipc--hello-timer)
       (stenel-ipc--cleanup-proc proc)
       (setq stenel-ipc--active-proc nil

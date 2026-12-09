@@ -76,6 +76,11 @@ pub mod error_code {
     /// this non-fatal code as `[MIC·ASR-OFF]` / `[AUDIO·ASR-OFF]` in the mode line instead of
     /// silently black-holing every subsequent utterance.
     pub const ASR_PAUSED: &str = "asr_paused";
+    /// The local Apple Silicon MLX `Qwen3-ASR` sidecar could not be started (missing venv/script,
+    /// handshake failure, timeout). Emacs treats this as a non-fatal hint: the Helper has already
+    /// fallen back to the cloud gateway, or to the pure local Paraformer pipeline when no key is
+    /// configured.
+    pub const MLX_UNAVAILABLE: &str = "mlx_unavailable";
     pub const CORRECTOR_UNREACHABLE: &str = "corrector_unreachable";
     pub const CORRECTOR_AUTH_FAILED: &str = "corrector_auth_failed";
     pub const CORRECTOR_MODEL_MISSING: &str = "corrector_model_missing";
@@ -466,11 +471,48 @@ pub fn parse_audio_processes(raw_json: &str) -> Result<Vec<AudioProcessInfo>, se
     serde_json::from_str(raw_json)
 }
 
+/// Requested ASR backend for a session.
+///
+/// `Auto` (the default) probes the local MLX installation with a sub-millisecond filesystem check:
+/// installed -> local MLX `Qwen3-ASR`; otherwise -> the cloud gateway. `Mlx` forces the local
+/// sidecar (a failure surfaces a non-fatal `mlx_unavailable` error and falls back), and `Cloud`
+/// never touches MLX at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AsrBackend {
+    #[default]
+    Auto,
+    Mlx,
+    Cloud,
+}
+
+/// `status.asr_backend` label for the local Apple Silicon Metal GPU `Qwen3-ASR` sidecar.
+pub const ASR_BACKEND_MLX: &str = "mlx";
+
+/// `status.asr_backend` label for the cloud DashScope-compatible gateway.
+pub const ASR_BACKEND_CLOUD: &str = "cloud";
+
+/// `status.asr_backend` label for the pure-local offline Paraformer pipeline (no cloud key).
+pub const ASR_BACKEND_LOCAL_ONLY: &str = "local_only";
+
 /// ASR section of `start_session`.
+///
+/// Every field is `#[serde(default)]` so pre-existing Emacs clients that only send `model` keep
+/// deserializing byte-for-byte identically (100% backward compatibility).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct StartAsrConfig {
     #[serde(default)]
     pub model: String,
+    #[serde(default)]
+    pub backend: AsrBackend,
+    #[serde(default)]
+    pub mlx_model: Option<String>,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub hotwords_path: Option<String>,
+    #[serde(default)]
+    pub hotwords: Vec<String>,
 }
 
 /// Corrector section of `start_session` (`model: null` disables D4 LLM correction).
@@ -940,6 +982,11 @@ pub enum ServerEvent {
         target_desc: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         gtcrn_active: Option<bool>,
+        /// Which ASR backend actually serves this session: `"mlx"` / `"cloud"` /
+        /// `"local_only"`. `None` (omitted from the wire JSON) while idle or before a session
+        /// resolves its backend, so the protocol stays backward compatible.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        asr_backend: Option<String>,
     },
     Interim {
         session_id: String,
@@ -1005,6 +1052,7 @@ impl ServerEvent {
             tap_state: None,
             target_desc: None,
             gtcrn_active: None,
+            asr_backend: None,
         }
     }
 
@@ -1029,7 +1077,18 @@ impl ServerEvent {
             tap_state: Some(tap_state),
             target_desc: Some(target_desc),
             gtcrn_active: Some(gtcrn_active),
+            asr_backend: None,
         }
+    }
+
+    /// Attach the optional `asr_backend` label (`"mlx"` / `"cloud"` / `"local_only"`).
+    ///
+    /// A no-op on non-`Status` variants, so call sites can chain it unconditionally.
+    pub fn with_asr_backend(mut self, label: Option<String>) -> Self {
+        if let ServerEvent::Status { asr_backend, .. } = &mut self {
+            *asr_backend = label;
+        }
+        self
     }
 
     pub fn to_ndjson_line(&self) -> Result<String, serde_json::Error> {
@@ -1621,5 +1680,89 @@ mod tests {
         assert!(!vst.contains("tcc_mic"));
         assert!(!vst.contains("aec_active"));
         assert!(vst.contains("\"tap_state\":\"active\""));
+        // Idle / unresolved sessions must omit `asr_backend` entirely (backward compatible).
+        assert!(!vst.contains("asr_backend"), "audio status leaked asr_backend: {vst}");
+
+        let mic_st = ServerEvent::mic_status(
+            "s2".into(),
+            SessionState::Recording,
+            true,
+            TccMicState::Granted,
+            TccTapState::Active,
+            CorrectorState::Disabled,
+            false,
+        )
+        .with_asr_backend(Some(ASR_BACKEND_MLX.to_owned()));
+        let mst = mic_st.to_ndjson_line().unwrap();
+        assert!(mst.contains("\"asr_backend\":\"mlx\""), "{mst}");
+        assert_eq!(
+            ServerEvent::from_ndjson_line(&mst).unwrap(),
+            mic_st,
+            "status must round-trip with asr_backend"
+        );
+    }
+
+    #[test]
+    fn start_asr_config_is_fully_backward_compatible_and_round_trips_new_knobs() {
+        // Legacy client: only `model` (every new field must default).
+        let legacy = ClientCommand::from_ndjson_line(
+            r#"{"type":"start_session","session_id":"s1","mode":"mic","asr":{"model":"qwen-audio-3.0-asr-flash"}}"#,
+        )
+        .unwrap();
+        match legacy {
+            ClientCommand::StartSession { asr, .. } => {
+                assert_eq!(asr.model, "qwen-audio-3.0-asr-flash");
+                assert_eq!(asr.backend, AsrBackend::Auto);
+                assert!(asr.mlx_model.is_none());
+                assert!(asr.language.is_none());
+                assert!(asr.hotwords_path.is_none());
+                assert!(asr.hotwords.is_empty());
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // Missing `asr` section entirely still deserializes (Default).
+        let no_asr =
+            ClientCommand::from_ndjson_line(r#"{"type":"start_session","session_id":"s1","mode":"mic"}"#)
+                .unwrap();
+        assert!(matches!(
+            no_asr,
+            ClientCommand::StartSession { asr, .. } if asr == StartAsrConfig::default()
+        ));
+
+        // Emacs (Wave 1B `stenel-core.el`) payload: `backend` is a snake_case symbol string.
+        let full = ClientCommand::from_ndjson_line(
+            r#"{"type":"start_session","session_id":"s1","mode":"mic","asr":{"model":"qwen-audio-3.0-asr-flash","backend":"mlx","mlx_model":"mlx-community/Qwen3-ASR-1.7B-8bit","language":"zh","hotwords_path":"/tmp/hotwords.txt","hotwords":["Emacs","stenel"]}}"#,
+        )
+        .unwrap();
+        let expected = StartAsrConfig {
+            model: "qwen-audio-3.0-asr-flash".into(),
+            backend: AsrBackend::Mlx,
+            mlx_model: Some("mlx-community/Qwen3-ASR-1.7B-8bit".into()),
+            language: Some("zh".into()),
+            hotwords_path: Some("/tmp/hotwords.txt".into()),
+            hotwords: vec!["Emacs".into(), "stenel".into()],
+        };
+        assert!(matches!(
+            &full,
+            ClientCommand::StartSession { asr, .. } if asr == &expected
+        ));
+        let line = full.to_ndjson_line().unwrap();
+        assert!(line.contains("\"backend\":\"mlx\""), "{line}");
+        assert_eq!(ClientCommand::from_ndjson_line(&line).unwrap(), full);
+
+        // Cloud / auto backends serialize as snake_case too.
+        assert_eq!(
+            serde_json::to_string(&AsrBackend::Cloud).unwrap(),
+            "\"cloud\""
+        );
+        assert_eq!(
+            serde_json::to_string(&AsrBackend::Auto).unwrap(),
+            "\"auto\""
+        );
+        assert_eq!(
+            serde_json::from_str::<AsrBackend>("\"mlx\"").unwrap(),
+            AsrBackend::Mlx
+        );
     }
 }
